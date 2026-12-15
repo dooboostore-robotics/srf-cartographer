@@ -1,0 +1,14 @@
+# Code style for the srf repositories (same file in every repo).
+# Google style with a 120-column limit, tuned to match the existing code:
+# keep #include blocks as written (sorted within a block), leave trailing
+# comments and comment line breaks alone, and allow short if/else on one line.
+# Format only the lines you touch:  git clang-format
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++20
+ColumnLimit: 120
+IncludeBlocks: Preserve
+ReflowComments: false
+AlignTrailingComments:
+  Kind: Leave
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse

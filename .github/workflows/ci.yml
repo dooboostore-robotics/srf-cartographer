@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Linux runs in an Ubuntu 26.04 container (the same base as ROS 2 Lyrical).
+jobs:
+  linux:
+    name: linux (gcc)
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y g++ cmake ninja-build zlib1g-dev
+      - uses: actions/checkout@v4
+        with:
+          path: srf-cartographer
+      - uses: actions/checkout@v4
+        with:
+          repository: dooboostore-robotics/srf-engine
+          path: srf-engine
+          # While the srf repositories are private, the default token cannot read a sibling repository:
+          # add a SRF_REPOS_TOKEN secret with read access. Once they are public, github.token is enough.
+          token: ${{ secrets.SRF_REPOS_TOKEN || github.token }}
+      - run: cmake -S srf-cartographer -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSRF_ENGINE_DIR="$GITHUB_WORKSPACE/srf-engine"
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  macos:
+    name: macos (clang)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: srf-cartographer
+      - uses: actions/checkout@v4
+        with:
+          repository: dooboostore-robotics/srf-engine
+          path: srf-engine
+          # While the srf repositories are private, the default token cannot read a sibling repository:
+          # add a SRF_REPOS_TOKEN secret with read access. Once they are public, github.token is enough.
+          token: ${{ secrets.SRF_REPOS_TOKEN || github.token }}
+      - run: brew install ninja
+      - run: cmake -S srf-cartographer -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSRF_ENGINE_DIR="$GITHUB_WORKSPACE/srf-engine"
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure

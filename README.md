@@ -1,0 +1,227 @@
+# srf-cartographer — 2D SLAM (mapping + localization)
+
+> **Summary**: Corrects the robot pose by fitting lidar scans to an occupancy grid (scan matching) and publishes the `map → odom` TF. In `mapping` mode it builds a new map and publishes it on the `map` topic; in `localization` mode it only corrects the pose against an existing map. A simplified port of cartographer_ros (2D).
+
+
+Part of the [srf family](https://github.com/dooboostore-robotics/srf#the-srf-family): one static library, `srf_cartographer` (CMake target `srf_cartographer::srf_cartographer`), built on [srf-engine](https://github.com/dooboostore-robotics/srf-engine). Moved out of srf-engine (was `srf_engine/nodes/cartographer.hpp` · `srf_engine/cartographer/`, `srf_engine::nodes::Cartographer` · `srf_engine::cartographer::`). The node name, parameters, topics and TF are unchanged.
+
+## Build
+
+Put srf-engine next to this repo (or pass `-DSRF_ENGINE_DIR=`; without either it is fetched from GitHub once):
+
+```bash
+git clone https://github.com/dooboostore-robotics/srf-engine.git
+git clone https://github.com/dooboostore-robotics/srf-cartographer.git && cd srf-cartographer
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 4
+ctest --test-dir build --output-on-failure      # srf_cartographer_tests
+```
+
+In your project, after srf-engine:
+
+```cmake
+add_subdirectory(../srf-cartographer srf_cartographer)
+target_link_libraries(my_robot PRIVATE srf_cartographer::srf_cartographer)
+```
+
+## When to use
+
+- When **building a map** of a new place (`mode=mapping`).
+- When you want to keep track of **where the robot is** on a saved map (`mode=localization`, with [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md)/[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) publishing the map).
+- For navigation that needs an accurate map-frame pose (`map → base_footprint`) even when wheel odometry slips.
+
+## Flow diagram
+
+The part of the TF tree this node is responsible for:
+
+```mermaid
+flowchart LR
+    map -- "cartographer<br/>(map → odom)" --> odom -- "ekf / diff_drive_odometry<br/>(odom → base_footprint)" --> base_footprint -- "robot_state_publisher<br/>(tf_static)" --> base_scan
+```
+
+```mermaid
+flowchart LR
+    S["scan<br/>(LaserScan)"] --> C[cartographer_node]
+    M["map (latched)<br/>map published by map_server"] --> C
+    IP["initialpose<br/>(2D Pose Estimate)"] --> C
+    TF["tf / tf_static"] --> C
+    C -- "tf: map → odom<br/>(every tf_publish_period_sec)" --> T[TF]
+    C -- "map (latched, mapping mode)" --> V[viewer · map_saver · nav2]
+    C -- "slam_status (latched)<br/>idle/mapping/localization" --> V
+```
+
+Modes:
+
+```mermaid
+stateDiagram-v2
+    [*] --> mapping: default
+    mapping --> localization: mode parameter changed
+    localization --> mapping: (restarts on a new empty map)
+    mapping --> idle
+    localization --> idle
+    idle --> mapping
+    idle --> localization
+    note right of idle: ignores scans · publishes no TF/map
+    note right of localization: matches against the map received on the map topic
+```
+
+Processing one scan:
+
+```mermaid
+flowchart TD
+    A[scan arrives] --> I{idle?}
+    I -- yes --> X[ignore]
+    I -- no --> E{"every match_every-th?"}
+    E -- no --> X
+    E -- yes --> T["get the sensor pose in odom via TF<br/>(scan time → latest on failure)"]
+    T --> ST{"moved less than 1 cm and 0.5° since localizing?"}
+    ST -- yes --> X2[keep the last correction]
+    ST -- no --> P[at least 10 valid points?]
+    P -- no --> X
+    P -- yes --> G{is the map empty?}
+    G -- "yes (first scan in mapping)" --> INS
+    G -- "yes (localization)" --> X
+    G -- no --> MATCH["search around the predicted pose<br/>(linear/angular_search_window, wider when relocalizing)"]
+    MATCH --> SC{"score ≥ min_score?"}
+    SC -- yes --> UP[accept the found pose]
+    SC -- no --> REJ[rejected++, keep predicted pose]
+    UP & REJ --> MO[update map → odom]
+    MO --> INS{"mapping and moved by motion_filter?"}
+    INS -- yes --> ADD[insert scan into grid · map dirty]
+```
+
+## How it works
+
+### 1. Occupancy grid (ProbabilityGrid)
+
+- Each cell accumulates the "probability of being a wall" as **log-odds**. Cells a ray passes through get −0.4 (toward free), the end-point cell gets +0.85 (toward wall), and values are clamped to −2.0 ~ 3.5.
+- Cells are created only when needed. Unknown cells have probability 0.5.
+- When published as a map message, the grid is cropped to the smallest rectangle containing every touched cell and converted to probability 0~100 (−1 if unknown).
+- When a saved map (`OccupancyGrid`) is received, cell values (0~100) are converted to probability (clamped to 0.01~0.99) → log-odds to build the grid. **Rotation of the map origin is ignored.**
+
+### 2. Scan matching
+
+Searches a grid around the predicted pose (`map_to_odom ∘ sensor pose in odom`) for the pose at which the scan points **best land on cells with high wall probability**.
+
+- Three passes, progressively finer: (5 cm, 0.025 rad) → (1.25 cm, 0.00625 rad) → (3 mm, 0.0015 rad). The first pass covers `±linear_search_window` and `±angular_search_window`; later passes cover only half the previous pass's step.
+- Score = average wall probability at the point positions (bilinear interpolation).
+- **delta cost**: if `translation_delta_cost_weight` (wt) or `rotation_delta_cost_weight` (wr) is greater than 0, the score is multiplied by `exp(−(wt·translation² + wr·rotation²))`. The farther from the predicted pose, the lower the score, so a few points from people or objects not on the map can't drag the pose sideways.
+- Scan points are evenly downsampled to about `num_matching_points` (for speed).
+- If the score is below `min_score`, the match is discarded (`rejected()` increments) and the odometry prediction is trusted as is.
+
+### 3. Relocalization — widening the search window
+
+In the following cases, **the very next match** searches wider than usual.
+
+| When | Search window |
+|---|---|
+| On switching to `mapping` or `localization` mode (start pose unknown) | normal window × 5 |
+| `initialpose` received with zero covariance (rough click on screen) | normal window × 5 |
+| `initialpose` with covariance | position: `max(linear_search_window, 3·σxy)`<br/>angle: `max(angular_search_window, 3·σyaw)` |
+
+`σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. In other words, a small covariance never narrows the search below the normal window. For example, if [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) announces a saved pose with σ 10 cm and 5°, it searches `max(0.1, 0.3) = ±0.3 m` in position and `max(6°, 15°) = ±15°` in angle.
+
+### 4. initialpose
+
+On receiving `initialpose` (`PoseWithCovarianceStamped`; `header.frame_id` must be `map_frame`), it combines it with the current `odom → tracking_frame` TF to recompute `map → odom` immediately, and turns on the "relocalization" above. If the `odom → tracking_frame` TF isn't available yet, it warns and ignores the message.
+
+### 5. When standing still
+
+Once localized, if the sensor has moved less than **1 cm and 0.5°**, matching is skipped and the last correction is used (saves CPU; the map doesn't change during mapping either).
+
+### 6. Inserting into the map (mapping)
+
+After matching, a scan is inserted into the grid only if the robot has moved at least `motion_filter_max_distance` or turned at least `motion_filter_max_angle` since the last inserted pose. The updated map is published on the `map` topic (latched) every `map_publish_period_sec`. If its own map comes back in on the `map` topic (same stamp and size), it is ignored.
+
+### 7. TF publishing
+
+Every `tf_publish_period_sec` (when not `idle` and localized at least once), it publishes `map → odom` stamped with the current time. If `tf_smoothing` is greater than 0, each publish moves from the previous value toward the target by only the `tf_smoothing` fraction.
+
+## Interface
+
+### Topics
+
+| Direction | Name | Type | QoS | Description |
+|---|---|---|---|---|
+| In | value of `scan_topic` (default `scan`) | `sensor_msgs/LaserScan` | `QOS_DEFAULT` | Lidar |
+| In | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | Map for localization |
+| In | `initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | `QOS_DEFAULT` | Manual/automatic initial pose |
+| In | `tf`, `tf_static` | `tf2_msgs/TFMessage` | `QOS_TF` / `QOS_TF_STATIC` | `odom → sensor`, `odom → tracking_frame` |
+| Out | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
+| Out | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | Mapping mode only |
+| Out | `slam_status` | `std_msgs/String` | `QOS_LATCHED` | Current mode |
+
+### Parameters
+
+| Name | Type | Default | Validation | Description |
+|---|---|---|---|---|
+| `map_frame` | string | `"map"` | | |
+| `odom_frame` | string | `"odom"` | | |
+| `tracking_frame` | string | `"base_footprint"` | | Body frame that initialpose refers to |
+| `scan_topic` | string | `"scan"` | | Read at construction only |
+| `resolution` | double | `0.05` | > 0 | Cell size of a new map (m) |
+| `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period (at construction) |
+| `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period (at construction) |
+| `linear_search_window` | double | `0.1` | > 0 | Normal position search window ± (m) |
+| `angular_search_window` | double | `6°` (0.1047 rad) | > 0 | Normal angle search window ± (rad) |
+| `translation_delta_cost_weight` | double | `0.0` | ≥ 0 | Translation penalty (0 = none) |
+| `rotation_delta_cost_weight` | double | `0.0` | ≥ 0 | Rotation penalty (0 = none) |
+| `min_score` | double | `0.55` | 0~1 | Matches below this are discarded |
+| `motion_filter_max_distance` | double | `0.05` | > 0 | Minimum movement before inserting into the map (m) |
+| `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | Minimum rotation before inserting into the map (rad) |
+| `num_matching_points` | int | `60` | > 0 | Number of points used for matching (approx.) |
+| `match_every` | int | `1` | ≥ 1 | Process every Nth scan |
+| `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 applies immediately |
+| `mode` | string | `"mapping"` | `idle`·`mapping`·`localization` | Changeable at runtime |
+
+## Example
+
+```cpp
+#include "srf_cartographer/nodes/cartographer.hpp"
+
+// Build a map
+nodes.push_back(std::make_unique<srf_cartographer::Cartographer>(context));
+
+// Localize on a saved map (map_server/map_catalog publishes the map topic)
+nodes.push_back(std::make_unique<srf_cartographer::Cartographer>(
+    context, "cartographer_node",
+    std::map<std::string, srf_engine::ParamValue>{
+        {"mode", std::string("localization")},
+        {"translation_delta_cost_weight", 10.0},
+        {"rotation_delta_cost_weight", 10.0},
+    }));
+```
+
+[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) switches modes for you (`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). To switch directly, change `mode` via `cartographer_node/set_parameters`.
+
+Status: `mode()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`.
+
+## Differences from ROS 2
+
+- No loop closure (global optimization, submaps). The map is a single grid with real-time correlative scan matching only. Driving long distances in large areas can bend the map.
+- Configuration is node parameters, not Lua files. Some parameter names (`translation_delta_cost_weight`, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`) mean the same as in cartographer.
+- Localization mode is switched within a single node via the `mode` parameter (cartographer uses a pure localization config and a separate launch).
+- **The `initialpose` covariance sets the search window** (not something cartographer_ros does).
+
+## Caveats and limitations
+
+- Switching `mode` to `mapping` discards the current map and starts **a new one relative to the start point (the current odom origin)**.
+- On switching to `localization`, it sets `map_to_odom` to zero, assumes "map origin = current odom origin", and searches wide. If the robot is somewhere else, provide an `initialpose` ([map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) announces the saved pose automatically).
+- Without TF between the scan, body, and odom, it does nothing.
+- With `tf_smoothing`, **smaller** values follow more slowly (0.1 = 10% each time). But 0 means "no smoothing (immediate)", so behavior is discontinuous near 0.
+- Maps with a rotated origin won't match.
+
+## Related docs
+
+- [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) — map name management, mode switching, pose save/restore
+- [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_saver.md)
+- [ekf](ekf.md) · [diff_drive_odometry](diff_drive_odometry.md) — `odom → base_footprint`
+- [frontier_explorer](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/frontier_explorer.md) — automatic exploration while mapping
+
+## Source locations
+
+- [`include/srf_cartographer/nodes/cartographer.hpp`](include/srf_cartographer/nodes/cartographer.hpp)
+- [`src/nodes/cartographer.cpp`](src/nodes/cartographer.cpp)
+- [`include/srf_cartographer/scan_matcher.hpp`](include/srf_cartographer/scan_matcher.hpp)
+- [`include/srf_cartographer/probability_grid.hpp`](include/srf_cartographer/probability_grid.hpp)
+- Tests: [`tests/test_cartographer.cpp`](tests/test_cartographer.cpp)
