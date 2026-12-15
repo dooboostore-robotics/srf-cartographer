@@ -22,14 +22,14 @@ namespace srf_cartographer {
 //
 // mode: idle / mapping / localization. mapping은 새 지도를 만들며 map 토픽(latch)으로 내고,
 // localization은 map_server가 낸 지도에 맞춰 위치만 고친다. /initialpose(2D Pose Estimate)를 받는다.
-class Cartographer final : public srf_engine::Node {
+class CartographerNode final : public srf_engine::Node {
  public:
-  explicit Cartographer(srf_engine::Context& context, std::string name = "cartographer_node",
+  explicit CartographerNode(srf_engine::Context& context, std::string name = "cartographer_node",
                         std::map<std::string, srf_engine::ParamValue> parameters = {});
-  ~Cartographer() override;
+  ~CartographerNode() override;
 
-  Cartographer(const Cartographer&) = delete;
-  Cartographer& operator=(const Cartographer&) = delete;
+  CartographerNode(const CartographerNode&) = delete;
+  CartographerNode& operator=(const CartographerNode&) = delete;
 
   [[nodiscard]] std::string mode() const;
   [[nodiscard]] int scans() const;

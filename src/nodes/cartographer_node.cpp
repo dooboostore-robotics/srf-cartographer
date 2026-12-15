@@ -1,4 +1,4 @@
-#include "srf_cartographer/nodes/cartographer.hpp"
+#include "srf_cartographer/nodes/cartographer_node.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,7 +26,7 @@ constexpr double kRelocalizeScale = 5.0;  // 지도 load/initialpose 뒤 첫 매
 
 }  // namespace
 
-Cartographer::Cartographer(Context& context, std::string name, std::map<std::string, ParamValue> parameters)
+CartographerNode::CartographerNode(Context& context, std::string name, std::map<std::string, ParamValue> parameters)
     : Node(context, std::move(name), std::move(parameters)), buffer_(60.0), broadcaster_(*this) {
   const auto positive = [](const double& value) { return value > 0.0; };
   const auto nonnegative = [](const double& value) { return value >= 0.0; };
@@ -70,46 +70,46 @@ Cartographer::Cartographer(Context& context, std::string name, std::map<std::str
                 resolution_.value());
 }
 
-std::string Cartographer::mode() const {
+std::string CartographerNode::mode() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return mode_str_;
 }
 
-Cartographer::~Cartographer() {
+CartographerNode::~CartographerNode() {
   shutdown();  // 타이머·구독 콜백이 멤버를 만지기 전에 멈춘다
 }
 
-int Cartographer::scans() const {
+int CartographerNode::scans() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return scans_;
 }
 
-int Cartographer::rejected() const {
+int CartographerNode::rejected() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return rejected_;
 }
 
-bool Cartographer::localized() const {
+bool CartographerNode::localized() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return localized_;
 }
 
-std::size_t Cartographer::map_cells() const {
+std::size_t CartographerNode::map_cells() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return grid_ ? grid_->size() : 0;
 }
 
-Pose2 Cartographer::map_to_odom() const {
+Pose2 CartographerNode::map_to_odom() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return map_to_odom_;
 }
 
-std::string Cartographer::slam_status() const {
+std::string CartographerNode::slam_status() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return mode_str_;
 }
 
-void Cartographer::set_mode(const std::string& mode) {
+void CartographerNode::set_mode(const std::string& mode) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (mode == mode_str_) {
@@ -144,7 +144,7 @@ void Cartographer::set_mode(const std::string& mode) {
   publish("slam_status", msgs::String{mode}, QOS_LATCHED);
 }
 
-void Cartographer::on_scan(const msgs::LaserScan& scan) {
+void CartographerNode::on_scan(const msgs::LaserScan& scan) {
   scan_lag_.store(std::max(0.0, now() - scan.header.stamp), std::memory_order_relaxed);
   last_scan_arrival_.store(now(), std::memory_order_relaxed);
   std::string mode;
@@ -252,7 +252,7 @@ void Cartographer::on_scan(const msgs::LaserScan& scan) {
   }
 }
 
-void Cartographer::on_map(const msgs::OccupancyGrid& map) {
+void CartographerNode::on_map(const msgs::OccupancyGrid& map) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (std::abs(map.header.stamp - own_map_stamp_) < 1e-9 && map.info.width == own_map_width_ &&
       map.info.height == own_map_height_) {
@@ -265,7 +265,7 @@ void Cartographer::on_map(const msgs::OccupancyGrid& map) {
   }
 }
 
-void Cartographer::on_initial_pose(const msgs::PoseWithCovarianceStamped& message) {
+void CartographerNode::on_initial_pose(const msgs::PoseWithCovarianceStamped& message) {
   if (message.header.frame_id != map_frame_.value()) {
     logger().warn("/initialpose는 %s 좌표계여야 한다: %s", map_frame_.value().c_str(),
                   message.header.frame_id.c_str());
@@ -303,7 +303,7 @@ void Cartographer::on_initial_pose(const msgs::PoseWithCovarianceStamped& messag
                     kDegreesToRadians);
 }
 
-void Cartographer::publish_map() {
+void CartographerNode::publish_map() {
   msgs::OccupancyGrid message;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -322,7 +322,7 @@ void Cartographer::publish_map() {
   logger().info("지도 발행: %ux%u", width, height);
 }
 
-void Cartographer::publish_tf() {
+void CartographerNode::publish_tf() {
   Pose2 pose;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -351,7 +351,7 @@ void Cartographer::publish_tf() {
   broadcaster_.send_transform(transform);
 }
 
-bool Cartographer::moved(const Pose2& pose) const {
+bool CartographerNode::moved(const Pose2& pose) const {
   if (!has_last_inserted_) {
     return true;
   }

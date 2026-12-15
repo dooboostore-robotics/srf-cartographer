@@ -180,13 +180,13 @@ flowchart TD
 ## 예제
 
 ```cpp
-#include "srf_cartographer/nodes/cartographer.hpp"
+#include "srf_cartographer/nodes/cartographer_node.hpp"
 
 // 지도 만들기
-nodes.push_back(std::make_unique<srf_cartographer::Cartographer>(context));
+nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(context));
 
 // 저장된 지도에서 위치 추정 (map_server/map_catalog 가 map topic 을 publish)
-nodes.push_back(std::make_unique<srf_cartographer::Cartographer>(
+nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
     context, "cartographer_node",
     std::map<std::string, srf_engine::ParamValue>{
         {"mode", std::string("localization")},
@@ -223,8 +223,8 @@ nodes.push_back(std::make_unique<srf_cartographer::Cartographer>(
 
 ## 소스 위치
 
-- [`include/srf_cartographer/nodes/cartographer.hpp`](include/srf_cartographer/nodes/cartographer.hpp)
-- [`src/nodes/cartographer.cpp`](src/nodes/cartographer.cpp)
+- [`include/srf_cartographer/nodes/cartographer_node.hpp`](include/srf_cartographer/nodes/cartographer_node.hpp)
+- [`src/nodes/cartographer_node.cpp`](src/nodes/cartographer_node.cpp)
 - [`include/srf_cartographer/scan_matcher.hpp`](include/srf_cartographer/scan_matcher.hpp)
 - [`include/srf_cartographer/probability_grid.hpp`](include/srf_cartographer/probability_grid.hpp)
 - 테스트: [`tests/test_cartographer.cpp`](tests/test_cartographer.cpp)
