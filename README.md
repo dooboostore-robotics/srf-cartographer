@@ -1,9 +1,11 @@
+English · [한국어](README_KO.md)
+
 # srf-cartographer — 2D SLAM (mapping + localization)
 
 > **Summary**: Corrects the robot pose by fitting lidar scans to an occupancy grid (scan matching) and publishes the `map → odom` TF. In `mapping` mode it builds a new map and publishes it on the `map` topic; in `localization` mode it only corrects the pose against an existing map. A simplified port of cartographer_ros (2D).
 
 
-Part of the [srf family](https://github.com/dooboostore-robotics/srf#the-srf-family): one static library, `srf_cartographer` (CMake target `srf_cartographer::srf_cartographer`), built on [srf-engine](https://github.com/dooboostore-robotics/srf-engine). Moved out of srf-engine (was `srf_engine/nodes/cartographer.hpp` · `srf_engine/cartographer/`, `srf_engine::nodes::Cartographer` · `srf_engine::cartographer::`). The node name, parameters, topics and TF are unchanged.
+Part of the [srf family](https://github.com/dooboostore-robotics/srf#the-srf-family): one static library, `srf_cartographer` (CMake target `srf_cartographer::srf_cartographer`), built on [srf-engine](https://github.com/dooboostore-robotics/srf-engine) and [srf-tf](https://github.com/dooboostore-robotics/srf-tf). Moved out of srf-engine (was `srf_engine/nodes/cartographer.hpp` · `srf_engine/cartographer/`, `srf_engine::nodes::Cartographer` · `srf_engine::cartographer::`). The node name, parameters, topics and TF are unchanged.
 
 ## Build
 
@@ -11,6 +13,7 @@ Put srf-engine next to this repo (or pass `-DSRF_ENGINE_DIR=`; without either it
 
 ```bash
 git clone https://github.com/dooboostore-robotics/srf-engine.git
+git clone https://github.com/dooboostore-robotics/srf-tf.git
 git clone https://github.com/dooboostore-robotics/srf-cartographer.git && cd srf-cartographer
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4

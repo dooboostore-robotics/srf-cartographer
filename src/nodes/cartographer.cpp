@@ -9,9 +9,9 @@
 #include <utility>
 #include <vector>
 
-#include "srf_engine/tf/math.hpp"
+#include "srf_engine/math.hpp"
 #include "srf_engine/qos.hpp"
-#include "srf_engine/tf/tf_topics.hpp"
+#include "srf_tf/tf_topics.hpp"
 
 namespace srf_cartographer {
 
@@ -52,7 +52,7 @@ Cartographer::Cartographer(Context& context, std::string name, std::map<std::str
                                             [](const double& value) { return value >= 0.0 && value < 1.0; });
 
   grid_ = std::make_unique<ProbabilityGrid>(resolution_.value());
-  listener_ = std::make_unique<TransformListener>(buffer_, *this);
+  listener_ = std::make_unique<srf_tf::TransformListener>(buffer_, *this);
   subscribe<msgs::LaserScan>(scan_topic_.value(), [this](const msgs::LaserScan& scan) { on_scan(scan); });
   subscribe<msgs::OccupancyGrid>(
       "map", [this](const msgs::OccupancyGrid& map) { on_map(map); }, QOS_LATCHED);
@@ -164,16 +164,16 @@ void Cartographer::on_scan(const msgs::LaserScan& scan) {
   msgs::TransformStamped transform;
   try {
     transform = buffer_.lookup_transform(odom_frame_.value(), scan.header.frame_id, scan.header.stamp);
-  } catch (const TransformException&) {
+  } catch (const srf_tf::TransformException&) {
     try {  // 스캔이 TF보다 먼저 왔다: 최신 TF로 (버리면 바퀴가 헛돌 때 스캔이 연달아 빠져 위치를 놓친다)
       transform = buffer_.lookup_transform(odom_frame_.value(), scan.header.frame_id);
-    } catch (const TransformException&) {
+    } catch (const srf_tf::TransformException&) {
       return;
     }
   }
   const Pose2 sensor_in_odom{transform.transform.translation.x,
                                            transform.transform.translation.y,
-                                           tfmath::yaw_of(transform.transform.rotation)};
+                                           math::yaw_of(transform.transform.rotation)};
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -274,15 +274,15 @@ void Cartographer::on_initial_pose(const msgs::PoseWithCovarianceStamped& messag
   msgs::TransformStamped transform;
   try {
     transform = buffer_.lookup_transform(odom_frame_.value(), tracking_frame_.value());
-  } catch (const TransformException&) {
+  } catch (const srf_tf::TransformException&) {
     logger().warn("%s -> %s TF가 아직 없어 /initialpose를 쓸 수 없다", odom_frame_.value().c_str(),
                   tracking_frame_.value().c_str());
     return;
   }
   const Pose2 base_in_odom{transform.transform.translation.x, transform.transform.translation.y,
-                                         tfmath::yaw_of(transform.transform.rotation)};
+                                         math::yaw_of(transform.transform.rotation)};
   const Pose2 base_in_map{message.pose.pose.position.x, message.pose.pose.position.y,
-                                        tfmath::yaw_of(message.pose.pose.orientation)};
+                                        math::yaw_of(message.pose.pose.orientation)};
   {
     std::lock_guard<std::mutex> lock(mutex_);
     map_to_odom_ = compose(base_in_map, inverse(base_in_odom));
@@ -347,7 +347,7 @@ void Cartographer::publish_tf() {
   transform.header.frame_id = map_frame_.value();
   transform.child_frame_id = odom_frame_.value();
   transform.transform.translation = {pose[0], pose[1], 0.0};
-  transform.transform.rotation = tfmath::from_yaw(pose[2]);
+  transform.transform.rotation = math::from_yaw(pose[2]);
   broadcaster_.send_transform(transform);
 }
 

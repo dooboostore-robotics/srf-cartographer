@@ -12,8 +12,8 @@
 #include "srf_cartographer/scan_matcher.hpp"
 #include "srf_engine/msgs.hpp"
 #include "srf_engine/node.hpp"
-#include "srf_engine/tf/tf.hpp"
-#include "srf_engine/tf/tf_topics.hpp"
+#include "srf_tf/buffer.hpp"
+#include "srf_tf/tf_topics.hpp"
 
 namespace srf_cartographer {
 
@@ -103,9 +103,9 @@ class Cartographer final : public srf_engine::Node {
   std::uint32_t own_map_width_ = 0;
   std::uint32_t own_map_height_ = 0;
 
-  srf_engine::Buffer buffer_;
-  std::unique_ptr<srf_engine::TransformListener> listener_;
-  srf_engine::TransformBroadcaster broadcaster_;
+  srf_tf::Buffer buffer_;
+  std::unique_ptr<srf_tf::TransformListener> listener_;
+  srf_tf::TransformBroadcaster broadcaster_;
 };
 
 }  // namespace srf_cartographer

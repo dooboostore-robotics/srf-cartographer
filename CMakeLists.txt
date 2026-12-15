@@ -25,17 +25,31 @@ if(NOT TARGET srf_engine::srf_engine)
   endif()
 endif()
 
+# srf_tf::srf_tf (TF buffer, listener, broadcasters): from the parent project, or a srf-tf checkout next to this repo.
+if(NOT TARGET srf_tf::srf_tf)
+  set(SRF_TF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../srf-tf" CACHE PATH "srf-tf checkout (fetched from GitHub when missing)")
+  if(EXISTS "${SRF_TF_DIR}/CMakeLists.txt")
+    add_subdirectory(${SRF_TF_DIR} srf_tf_build)
+  else()
+    include(FetchContent)
+    FetchContent_Declare(srf_tf GIT_REPOSITORY https://github.com/dooboostore-robotics/srf-tf.git GIT_TAG main GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(srf_tf)
+  endif()
+endif()
+
 option(SRF_CARTOGRAPHER_BUILD_TESTS "Build srf_cartographer tests" ${_srf_cartographer_tests_default})
 
 # 2D SLAM in the style of cartographer_ros: scan matching against a probability grid, map -> odom TF, mapping / localization modes.
 add_library(srf_cartographer STATIC
   src/nodes/cartographer.cpp
+  src/probability_grid.cpp
+  src/scan_matcher.cpp
 )
 add_library(srf_cartographer::srf_cartographer ALIAS srf_cartographer)
 target_include_directories(srf_cartographer PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_link_libraries(srf_cartographer PUBLIC srf_engine::srf_engine)
+target_link_libraries(srf_cartographer PUBLIC srf_engine::srf_engine srf_tf::srf_tf)
 target_compile_options(srf_cartographer PRIVATE -Wall -Wextra -Wpedantic)
 
 if(SRF_CARTOGRAPHER_BUILD_TESTS)

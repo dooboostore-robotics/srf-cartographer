@@ -1,0 +1,230 @@
+[English](README.md) · 한국어
+
+# srf-cartographer — 2D SLAM (지도 작성 + 위치 추정)
+
+> **요약**: lidar scan 을 occupancy grid 에 맞춰 보며(scan matching) 로봇 pose 를 보정하고 `map → odom` TF 를 publish 한다. `mapping` 모드에서는 새 지도를 만들어 `map` topic 으로 publish 하고, `localization` 모드에서는 기존 지도에 맞춰 pose 만 보정한다. cartographer_ros(2D)를 단순화해서 옮긴 것이다.
+
+
+[srf family](https://github.com/dooboostore-robotics/srf#the-srf-family) 의 일부: static library 하나, `srf_cartographer`(CMake target `srf_cartographer::srf_cartographer`)이며 [srf-engine](https://github.com/dooboostore-robotics/srf-engine) 과 [srf-tf](https://github.com/dooboostore-robotics/srf-tf) 위에 만들어졌다. srf-engine 에서 떼어 나왔다(예전에는 `srf_engine/nodes/cartographer.hpp` · `srf_engine/cartographer/`, `srf_engine::nodes::Cartographer` · `srf_engine::cartographer::`). node 이름, parameter, topic, TF 는 그대로다.
+
+## 빌드
+
+srf-engine 을 이 repo 옆에 둔다(또는 `-DSRF_ENGINE_DIR=` 을 넘긴다. 둘 다 없으면 GitHub 에서 한 번 받아 온다):
+
+```bash
+git clone https://github.com/dooboostore-robotics/srf-engine.git
+git clone https://github.com/dooboostore-robotics/srf-tf.git
+git clone https://github.com/dooboostore-robotics/srf-cartographer.git && cd srf-cartographer
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 4
+ctest --test-dir build --output-on-failure      # srf_cartographer_tests
+```
+
+내 프로젝트에서는 srf-engine 다음에:
+
+```cmake
+add_subdirectory(../srf-cartographer srf_cartographer)
+target_link_libraries(my_robot PRIVATE srf_cartographer::srf_cartographer)
+```
+
+## 언제 쓰나
+
+- 새 장소의 **지도를 만들 때**(`mode=mapping`).
+- 저장된 지도 위에서 **로봇이 어디 있는지** 계속 알고 싶을 때(`mode=localization`, [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md)/[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 가 지도를 publish).
+- 바퀴 odometry 가 미끄러져도 정확한 map frame pose(`map → base_footprint`)가 필요한 navigation 에.
+
+## 흐름도
+
+이 node 가 맡는 TF tree 부분:
+
+```mermaid
+flowchart LR
+    map -- "cartographer<br/>(map → odom)" --> odom -- "ekf / diff_drive_odometry<br/>(odom → base_footprint)" --> base_footprint -- "robot_state_publisher<br/>(tf_static)" --> base_scan
+```
+
+```mermaid
+flowchart LR
+    S["scan<br/>(LaserScan)"] --> C[cartographer_node]
+    M["map (latched)<br/>map_server 가 publish 한 지도"] --> C
+    IP["initialpose<br/>(2D Pose Estimate)"] --> C
+    TF["tf / tf_static"] --> C
+    C -- "tf: map → odom<br/>(tf_publish_period_sec 마다)" --> T[TF]
+    C -- "map (latched, mapping 모드)" --> V[viewer · map_saver · nav2]
+    C -- "slam_status (latched)<br/>idle/mapping/localization" --> V
+```
+
+모드:
+
+```mermaid
+stateDiagram-v2
+    [*] --> mapping: 기본값
+    mapping --> localization: mode parameter 변경
+    localization --> mapping: (빈 새 지도로 다시 시작)
+    mapping --> idle
+    localization --> idle
+    idle --> mapping
+    idle --> localization
+    note right of idle: scan 무시 · TF/map publish 안 함
+    note right of localization: map topic 으로 받은 지도에 맞춘다
+```
+
+scan 하나 처리하기:
+
+```mermaid
+flowchart TD
+    A[scan 도착] --> I{idle?}
+    I -- 예 --> X[무시]
+    I -- 아니오 --> E{"match_every 번째마다?"}
+    E -- 아니오 --> X
+    E -- 예 --> T["TF 로 odom 기준 센서 pose 얻기<br/>(scan 시각 → 실패하면 최신)"]
+    T --> ST{"위치 추정 이후 1 cm, 0.5° 미만 움직였나?"}
+    ST -- 예 --> X2[마지막 보정값 유지]
+    ST -- 아니오 --> P[유효한 점이 10개 이상?]
+    P -- 아니오 --> X
+    P -- 예 --> G{지도가 비었나?}
+    G -- "예 (mapping 의 첫 scan)" --> INS
+    G -- "예 (localization)" --> X
+    G -- 아니오 --> MATCH["예측 pose 주변 탐색<br/>(linear/angular_search_window, 재위치 추정 때는 더 넓게)"]
+    MATCH --> SC{"score ≥ min_score?"}
+    SC -- 예 --> UP[찾은 pose 채택]
+    SC -- 아니오 --> REJ[rejected++, 예측 pose 유지]
+    UP & REJ --> MO[map → odom 갱신]
+    MO --> INS{"mapping 이고 motion_filter 만큼 움직였나?"}
+    INS -- 예 --> ADD[scan 을 grid 에 삽입 · map dirty]
+```
+
+## 동작 방식
+
+### 1. Occupancy grid (ProbabilityGrid)
+
+- 각 셀은 "벽일 확률"을 **log-odds** 로 쌓는다. ray 가 지나가는 셀은 −0.4(빈 쪽으로), 끝점 셀은 +0.85(벽 쪽으로)를 받고, 값은 −2.0 ~ 3.5 로 제한한다.
+- 셀은 필요할 때만 만든다. 모르는 셀의 확률은 0.5 다.
+- map 메시지로 publish 할 때는 건드린 셀을 모두 담는 가장 작은 직사각형으로 잘라 확률 0~100(모르면 −1)으로 바꾼다.
+- 저장된 지도(`OccupancyGrid`)를 받으면 셀 값(0~100)을 확률(0.01~0.99 로 제한) → log-odds 로 바꿔 grid 를 만든다. **지도 origin 의 회전은 무시한다.**
+
+### 2. Scan matching
+
+예측 pose(`map_to_odom ∘ odom 기준 센서 pose`) 주변을 grid 로 탐색해서, scan 점들이 **벽 확률이 높은 셀에 가장 잘 놓이는** pose 를 찾는다.
+
+- 세 번에 걸쳐 점점 촘촘하게: (5 cm, 0.025 rad) → (1.25 cm, 0.00625 rad) → (3 mm, 0.0015 rad). 첫 단계는 `±linear_search_window` 와 `±angular_search_window` 를 덮고, 그다음 단계는 이전 단계 step 의 절반 범위만 덮는다.
+- Score = 점 위치에서의 벽 확률 평균(bilinear interpolation).
+- **delta cost**: `translation_delta_cost_weight`(wt)나 `rotation_delta_cost_weight`(wr)가 0 보다 크면 score 에 `exp(−(wt·translation² + wr·rotation²))` 을 곱한다. 예측 pose 에서 멀어질수록 score 가 낮아지므로, 지도에 없는 사람이나 물체에서 나온 몇 개의 점이 pose 를 옆으로 끌고 가지 못한다.
+- scan 점은 `num_matching_points` 개 정도로 고르게 솎아 낸다(속도 때문).
+- score 가 `min_score` 보다 낮으면 그 매칭은 버리고(`rejected()` 증가) odometry 예측을 그대로 믿는다.
+
+### 3. 재위치 추정 — 탐색 창 넓히기
+
+다음 경우에는 **바로 다음 매칭**이 평소보다 넓게 탐색한다.
+
+| 언제 | 탐색 창 |
+|---|---|
+| `mapping` 이나 `localization` 모드로 바꿀 때(시작 pose 를 모름) | 평소 창 × 5 |
+| covariance 가 0 인 `initialpose` 를 받았을 때(화면에서 대충 클릭) | 평소 창 × 5 |
+| covariance 가 있는 `initialpose` | 위치: `max(linear_search_window, 3·σxy)`<br/>각도: `max(angular_search_window, 3·σyaw)` |
+
+`σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. 즉 covariance 가 작아도 탐색 범위가 평소 창보다 좁아지지는 않는다. 예를 들어 [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 가 σ 10 cm, 5° 로 저장된 pose 를 알려 주면, 위치는 `max(0.1, 0.3) = ±0.3 m`, 각도는 `max(6°, 15°) = ±15°` 를 탐색한다.
+
+### 4. initialpose
+
+`initialpose`(`PoseWithCovarianceStamped`, `header.frame_id` 는 `map_frame` 이어야 함)를 받으면 현재 `odom → tracking_frame` TF 와 합쳐 `map → odom` 을 바로 다시 계산하고, 위의 "재위치 추정"을 켠다. `odom → tracking_frame` TF 를 아직 얻을 수 없으면 경고를 내고 메시지를 무시한다.
+
+### 5. 멈춰 있을 때
+
+한 번 위치를 잡은 뒤 센서가 **1 cm, 0.5°** 미만으로 움직였으면 매칭을 건너뛰고 마지막 보정값을 쓴다(CPU 절약. mapping 중에도 지도는 바뀌지 않는다).
+
+### 6. 지도에 삽입하기 (mapping)
+
+매칭 뒤, 마지막으로 삽입한 pose 이후 로봇이 `motion_filter_max_distance` 이상 움직였거나 `motion_filter_max_angle` 이상 돌았을 때만 scan 을 grid 에 삽입한다. 갱신된 지도는 `map_publish_period_sec` 마다 `map` topic(latched)으로 publish 한다. 자기가 낸 지도가 `map` topic 으로 다시 들어오면(stamp 와 크기가 같으면) 무시한다.
+
+### 7. TF publish
+
+`tf_publish_period_sec` 마다(`idle` 이 아니고 한 번이라도 위치를 잡았을 때) 현재 시각을 stamp 로 `map → odom` 을 publish 한다. `tf_smoothing` 이 0 보다 크면 publish 할 때마다 이전 값에서 목표값 쪽으로 `tf_smoothing` 비율만큼만 움직인다.
+
+## 인터페이스
+
+### Topic
+
+| 방향 | 이름 | 타입 | QoS | 설명 |
+|---|---|---|---|---|
+| 입력 | `scan_topic` 값(기본 `scan`) | `sensor_msgs/LaserScan` | `QOS_DEFAULT` | Lidar |
+| 입력 | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | localization 용 지도 |
+| 입력 | `initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | `QOS_DEFAULT` | 수동/자동 초기 pose |
+| 입력 | `tf`, `tf_static` | `tf2_msgs/TFMessage` | `QOS_TF` / `QOS_TF_STATIC` | `odom → sensor`, `odom → tracking_frame` |
+| 출력 | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
+| 출력 | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | mapping 모드에서만 |
+| 출력 | `slam_status` | `std_msgs/String` | `QOS_LATCHED` | 현재 모드 |
+
+### Parameter
+
+| 이름 | 타입 | 기본값 | 검증 | 설명 |
+|---|---|---|---|---|
+| `map_frame` | string | `"map"` | | |
+| `odom_frame` | string | `"odom"` | | |
+| `tracking_frame` | string | `"base_footprint"` | | initialpose 가 가리키는 몸체 frame |
+| `scan_topic` | string | `"scan"` | | 생성할 때만 읽음 |
+| `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m) |
+| `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기(생성 시) |
+| `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기(생성 시) |
+| `linear_search_window` | double | `0.1` | > 0 | 평소 위치 탐색 창 ±(m) |
+| `angular_search_window` | double | `6°` (0.1047 rad) | > 0 | 평소 각도 탐색 창 ±(rad) |
+| `translation_delta_cost_weight` | double | `0.0` | ≥ 0 | 이동 페널티(0 = 없음) |
+| `rotation_delta_cost_weight` | double | `0.0` | ≥ 0 | 회전 페널티(0 = 없음) |
+| `min_score` | double | `0.55` | 0~1 | 이보다 낮은 매칭은 버림 |
+| `motion_filter_max_distance` | double | `0.05` | > 0 | 지도에 삽입하기 전 최소 이동 거리(m) |
+| `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | 지도에 삽입하기 전 최소 회전(rad) |
+| `num_matching_points` | int | `60` | > 0 | 매칭에 쓰는 점 개수(대략) |
+| `match_every` | int | `1` | ≥ 1 | N 번째 scan 마다 처리 |
+| `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 이면 바로 적용 |
+| `mode` | string | `"mapping"` | `idle`·`mapping`·`localization` | 실행 중 변경 가능 |
+
+## 예제
+
+```cpp
+#include "srf_cartographer/nodes/cartographer.hpp"
+
+// 지도 만들기
+nodes.push_back(std::make_unique<srf_cartographer::Cartographer>(context));
+
+// 저장된 지도에서 위치 추정 (map_server/map_catalog 가 map topic 을 publish)
+nodes.push_back(std::make_unique<srf_cartographer::Cartographer>(
+    context, "cartographer_node",
+    std::map<std::string, srf_engine::ParamValue>{
+        {"mode", std::string("localization")},
+        {"translation_delta_cost_weight", 10.0},
+        {"rotation_delta_cost_weight", 10.0},
+    }));
+```
+
+[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 가 모드를 대신 바꿔 준다(`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). 직접 바꾸려면 `cartographer_node/set_parameters` 로 `mode` 를 바꾼다.
+
+상태: `mode()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`.
+
+## ROS 2 와 다른 점
+
+- loop closure(전역 최적화, submap)가 없다. 지도는 grid 하나이고 실시간 correlative scan matching 만 한다. 넓은 곳에서 오래 달리면 지도가 휠 수 있다.
+- 설정은 Lua 파일이 아니라 node parameter 다. 일부 parameter 이름(`translation_delta_cost_weight`, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`)은 cartographer 와 뜻이 같다.
+- localization 모드는 node 하나 안에서 `mode` parameter 로 바꾼다(cartographer 는 pure localization 설정과 별도 launch 를 쓴다).
+- **`initialpose` 의 covariance 가 탐색 창을 정한다**(cartographer_ros 에는 없는 동작).
+
+## 주의 사항과 한계
+
+- `mode` 를 `mapping` 으로 바꾸면 현재 지도를 버리고 **시작점(현재 odom origin) 기준의 새 지도**를 시작한다.
+- `localization` 으로 바꾸면 `map_to_odom` 을 0 으로 두고 "지도 origin = 현재 odom origin" 이라고 가정한 채 넓게 탐색한다. 로봇이 다른 곳에 있으면 `initialpose` 를 준다([map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 는 저장된 pose 를 자동으로 알려 준다).
+- scan, 몸체, odom 사이의 TF 가 없으면 아무것도 하지 않는다.
+- `tf_smoothing` 은 값이 **작을수록** 더 천천히 따라간다(0.1 = 매번 10%). 하지만 0 은 "smoothing 없음(바로 적용)" 이라서 0 근처에서 동작이 불연속이다.
+- origin 이 회전된 지도는 맞지 않는다.
+
+## 관련 문서
+
+- [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) — 지도 이름 관리, 모드 전환, pose 저장/복원
+- [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_saver.md)
+- [ekf](ekf.md) · [diff_drive_odometry](diff_drive_odometry.md) — `odom → base_footprint`
+- [frontier_explorer](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/frontier_explorer.md) — mapping 중 자동 탐사
+
+## 소스 위치
+
+- [`include/srf_cartographer/nodes/cartographer.hpp`](include/srf_cartographer/nodes/cartographer.hpp)
+- [`src/nodes/cartographer.cpp`](src/nodes/cartographer.cpp)
+- [`include/srf_cartographer/scan_matcher.hpp`](include/srf_cartographer/scan_matcher.hpp)
+- [`include/srf_cartographer/probability_grid.hpp`](include/srf_cartographer/probability_grid.hpp)
+- 테스트: [`tests/test_cartographer.cpp`](tests/test_cartographer.cpp)
