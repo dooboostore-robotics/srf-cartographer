@@ -1,10 +1,15 @@
 #include <cmath>
+#include <cstdint>
+#include <string>
 #include <numbers>
 #include <utility>
 #include <vector>
 
+#include "srf_cartographer/nodes/cartographer_node.hpp"
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
+#include "srf_engine/context.hpp"
+#include "srf_engine/node.hpp"
 
 #include "test_framework.hpp"
 
@@ -76,4 +81,33 @@ SRF_TEST(scan_matcher_finds_the_true_pose_from_a_wrong_guess) {
   CHECK_NEAR(truth[1], found[1], 0.015);
   CHECK_NEAR(truth[2], found[2], std::numbers::pi / 180.0);
   CHECK(value > 0.65);
+}
+
+SRF_TEST(cartographer_publish_period_is_live_and_scan_topic_is_read_only) {
+  namespace rcl = srf_engine::msgs::rcl_interfaces;
+  srf_engine::Context context;
+  srf_cartographer::CartographerNode cartographer(context, "cartographer");
+  srf_engine::Node client(context, "cartographer_client");
+  rcl::SetParametersRequest request;
+  rcl::Parameter p;
+  p.name = "map_publish_period_sec";
+  p.value.type = static_cast<std::uint8_t>(rcl::ParameterType::Double);
+  p.value.double_value = 0.25;
+  request.parameters.push_back(p);
+  p = {};
+  p.name = "scan_topic";
+  p.value.type = static_cast<std::uint8_t>(rcl::ParameterType::String);
+  p.value.string_value = "other";
+  request.parameters.push_back(p);
+  const auto response = client.call_service<rcl::SetParametersRequest, rcl::SetParametersResponse>("cartographer/set_parameters", request);
+  CHECK_EQ(2U, response.results.size());
+  if (response.results.size() == 2) {
+    CHECK(response.results[0].successful);
+    CHECK(!response.results[1].successful);
+    CHECK(response.results[1].reason.find("읽기 전용") != std::string::npos);
+  }
+  bool found = false;
+  for (const auto& timer : context.timers().stats())
+    if (std::abs(timer.period - 0.25) < 1e-9) found = true;
+  CHECK(found);
 }

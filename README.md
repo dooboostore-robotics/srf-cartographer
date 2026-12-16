@@ -161,10 +161,10 @@ Every `tf_publish_period_sec` (when not `idle` and localized at least once), it 
 | `map_frame` | string | `"map"` | | |
 | `odom_frame` | string | `"odom"` | | |
 | `tracking_frame` | string | `"base_footprint"` | | Body frame that initialpose refers to |
-| `scan_topic` | string | `"scan"` | | Read at construction only |
-| `resolution` | double | `0.05` | > 0 | Cell size of a new map (m) |
-| `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period (at construction) |
-| `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period (at construction) |
+| `scan_topic` | string | `"scan"` | | Read at construction only (read-only) |
+| `resolution` | double | `0.05` | > 0 | Cell size of a new map (m); a change applies from the next new map (mapping mode, reset, map load) |
+| `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period. Changing it rebuilds the timer |
+| `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period. Changing it rebuilds the timer |
 | `linear_search_window` | double | `0.1` | > 0 | Normal position search window ± (m) |
 | `angular_search_window` | double | `6°` (0.1047 rad) | > 0 | Normal angle search window ± (rad) |
 | `translation_delta_cost_weight` | double | `0.0` | ≥ 0 | Translation penalty (0 = none) |

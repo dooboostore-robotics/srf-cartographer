@@ -33,10 +33,17 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   map_frame_ = declare_parameter<std::string>("map_frame", std::string("map"));
   odom_frame_ = declare_parameter<std::string>("odom_frame", std::string("odom"));
   tracking_frame_ = declare_parameter<std::string>("tracking_frame", std::string("base_footprint"));
-  scan_topic_ = declare_parameter<std::string>("scan_topic", std::string("scan"));
-  resolution_ = declare_parameter<double>("resolution", 0.05, positive);
-  map_publish_period_sec_ = declare_parameter<double>("map_publish_period_sec", 1.0, positive);
-  tf_publish_period_sec_ = declare_parameter<double>("tf_publish_period_sec", 0.05, positive);
+  scan_topic_ = declare_parameter<std::string>("scan_topic", std::string("scan"), msgs::rcl_interfaces::ParameterDescriptor{.read_only = true});  // 켤 때 구독을 정해 읽기 전용
+  // 셀 크기: 쌓고 있는 지도는 그대로 두고, 바꾸면 다음 새 지도부터 (원래 동작)
+  resolution_ = declare_parameter<double>("resolution", 0.05, positive);  // 바꾸면 다음 새 지도 (mapping 으로 · 초기화 · 지도 읽기) 부터
+  map_publish_period_sec_ = declare_parameter<double>("map_publish_period_sec", 1.0, positive, [this](const double& period) {
+    map_timer_.cancel();  // 서비스로 바꾸면 그 주기로 다시
+    map_timer_ = create_timer(period, [this] { publish_map(); });
+  });
+  tf_publish_period_sec_ = declare_parameter<double>("tf_publish_period_sec", 0.05, positive, [this](const double& period) {
+    tf_timer_.cancel();
+    tf_timer_ = create_timer(period, [this] { publish_tf(); });
+  });
   linear_search_window_ = declare_parameter<double>("linear_search_window", 0.1, positive);
   angular_search_window_ = declare_parameter<double>("angular_search_window", 6.0 * kDegreesToRadians, positive);
   translation_delta_cost_weight_ = declare_parameter<double>("translation_delta_cost_weight", 0.0, nonnegative);
@@ -58,8 +65,8 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
       "map", [this](const msgs::OccupancyGrid& map) { on_map(map); }, QOS_LATCHED);
   subscribe<msgs::PoseWithCovarianceStamped>(
       "initialpose", [this](const msgs::PoseWithCovarianceStamped& message) { on_initial_pose(message); });
-  create_timer(map_publish_period_sec_.value(), [this] { publish_map(); });
-  create_timer(tf_publish_period_sec_.value(), [this] { publish_tf(); });
+  map_timer_ = create_timer(map_publish_period_sec_.value(), [this] { publish_map(); });
+  tf_timer_ = create_timer(tf_publish_period_sec_.value(), [this] { publish_tf(); });
   mode_ = declare_parameter<std::string>(
       "mode", std::string("mapping"),
       [](const std::string& value) { return value == "idle" || value == "mapping" || value == "localization"; },

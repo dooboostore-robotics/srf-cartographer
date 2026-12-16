@@ -161,10 +161,10 @@ flowchart TD
 | `map_frame` | string | `"map"` | | |
 | `odom_frame` | string | `"odom"` | | |
 | `tracking_frame` | string | `"base_footprint"` | | initialpose 가 가리키는 몸체 frame |
-| `scan_topic` | string | `"scan"` | | 생성할 때만 읽음 |
-| `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m) |
-| `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기(생성 시) |
-| `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기(생성 시) |
+| `scan_topic` | string | `"scan"` | | 생성할 때만 읽음 (읽기 전용) |
+| `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
+| `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기. 바꾸면 타이머를 다시 만든다 |
+| `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기. 바꾸면 타이머를 다시 만든다 |
 | `linear_search_window` | double | `0.1` | > 0 | 평소 위치 탐색 창 ±(m) |
 | `angular_search_window` | double | `6°` (0.1047 rad) | > 0 | 평소 각도 탐색 창 ±(rad) |
 | `translation_delta_cost_weight` | double | `0.0` | ≥ 0 | 이동 페널티(0 = 없음) |

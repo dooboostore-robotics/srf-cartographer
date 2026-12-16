@@ -106,6 +106,8 @@ class CartographerNode final : public srf_engine::Node {
   srf_tf::Buffer buffer_;
   std::unique_ptr<srf_tf::TransformListener> listener_;
   srf_tf::TransformBroadcaster broadcaster_;
+  srf_engine::Timer map_timer_;  // 주기를 바꾸면 다시 만든다
+  srf_engine::Timer tf_timer_;
 };
 
 }  // namespace srf_cartographer
