@@ -2,12 +2,14 @@
 #include <cstdint>
 #include <string>
 #include <numbers>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "srf_cartographer/nodes/cartographer_node.hpp"
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
+#include "srf_engine/cloud_io.hpp"
 #include "srf_engine/context.hpp"
 #include "srf_engine/node.hpp"
 
@@ -81,6 +83,45 @@ SRF_TEST(scan_matcher_finds_the_true_pose_from_a_wrong_guess) {
   CHECK_NEAR(truth[1], found[1], 0.015);
   CHECK_NEAR(truth[2], found[2], std::numbers::pi / 180.0);
   CHECK(value > 0.65);
+}
+
+SRF_TEST(project_keeps_the_height_band_and_one_point_per_cell) {
+  // 카메라가 (1, 0, 0.5) 에 있다: 바닥 · 책상 높이 (같은 칸에 둘) · 천장
+  const auto cloud = srf_engine::make_cloud({{0.0F, 0.0F, -0.5F}, {1.0F, 0.0F, -0.2F}, {1.01F, 0.0F, -0.2F}, {2.0F, 0.0F, 1.5F}}, {}, "camera", 0.0);
+  srf_engine::msgs::Transform odom_from_camera;
+  odom_from_camera.translation = {1.0, 0.0, 0.5};
+  const auto points = srf_cartographer::project(cloud, odom_from_camera, 0.05, 0.5, 0.05);
+  CHECK_EQ(1U, points.size());
+  if (points.size() == 1) CHECK_NEAR(2.0, points[0].first, 1e-6);
+}
+
+SRF_TEST(probability_grid_keeps_cloud_points_the_lidar_sees_through) {
+  auto grid = room_grid();
+  for (int seen = 0; seen < 2; ++seen) grid.insert_points({{0.525, 1.025}});  // 책상 상판 (카메라가 두 번 봤다): 라이다는 그 밑으로 벽까지 본다
+  for (int pass = 0; pass < 20; ++pass) grid.insert({1.0, 1.0}, walls());
+  CHECK(grid.probability(0.525, 1.025) > 0.65);
+  CHECK(grid.probability(1.5, 1.0) < 0.45);  // 다른 빈 곳은 그대로 빈다
+}
+
+SRF_TEST(probability_grid_cloud_rays_free_the_cells_before_the_hit) {
+  srf_cartographer::ProbabilityGrid grid(0.05);
+  for (int seen = 0; seen < 3; ++seen) grid.insert_points({{2.025, 1.025}}, std::pair(1.025, 1.025));
+  CHECK(grid.probability(1.525, 1.025) < 0.45);  // 센서와 점 사이는 빈다
+  CHECK(grid.probability(2.025, 1.025) > 0.65);  // 끝점은 벽
+  for (int seen = 0; seen < 20; ++seen) grid.insert_points({{3.025, 1.025}}, std::pair(1.025, 1.025));
+  CHECK(grid.probability(2.025, 1.025) > 0.65);  // 한 번 넣은 점 칸은 다른 광선이 깎지 않는다
+}
+
+SRF_TEST(cartographer_needs_at_least_one_input) {
+  srf_engine::Context context;
+  bool refused = false;
+  try {
+    srf_cartographer::CartographerNode none(context, "none", {{"scan_topic", std::string("")}, {"points_topic", std::string("")}});
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  CHECK(refused);
+  srf_cartographer::CartographerNode camera_only(context, "camera_only", {{"scan_topic", std::string("")}});  // 라이다 없는 로봇
 }
 
 SRF_TEST(cartographer_publish_period_is_live_and_scan_topic_is_read_only) {

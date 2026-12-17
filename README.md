@@ -30,7 +30,7 @@ target_link_libraries(my_robot PRIVATE srf_cartographer::srf_cartographer)
 ## When to use
 
 - When **building a map** of a new place (`mode=mapping`).
-- When you want to keep track of **where the robot is** on a saved map (`mode=localization`, with [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md)/[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) publishing the map).
+- When you want to keep track of **where the robot is** on a saved map (`mode=localization`, with [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server.md)/[map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) publishing the map).
 - For navigation that needs an accurate map-frame pose (`map → base_footprint`) even when wheel odometry slips.
 
 ## Flow diagram
@@ -122,7 +122,7 @@ In the following cases, **the very next match** searches wider than usual.
 | `initialpose` received with zero covariance (rough click on screen) | normal window × 5 |
 | `initialpose` with covariance | position: `max(linear_search_window, 3·σxy)`<br/>angle: `max(angular_search_window, 3·σyaw)` |
 
-`σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. In other words, a small covariance never narrows the search below the normal window. For example, if [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) announces a saved pose with σ 10 cm and 5°, it searches `max(0.1, 0.3) = ±0.3 m` in position and `max(6°, 15°) = ±15°` in angle.
+`σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. In other words, a small covariance never narrows the search below the normal window. For example, if [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) announces a saved pose with σ 10 cm and 5°, it searches `max(0.1, 0.3) = ±0.3 m` in position and `max(6°, 15°) = ±15°` in angle.
 
 ### 4. initialpose
 
@@ -140,6 +140,16 @@ After matching, a scan is inserted into the grid only if the robot has moved at 
 
 Every `tf_publish_period_sec` (when not `idle` and localized at least once), it publishes `map → odom` stamped with the current time. If `tf_smoothing` is greater than 0, each publish moves from the previous value toward the target by only the `tf_smoothing` fraction.
 
+### 8. Point cloud input (optional)
+
+Besides the lidar scan, the node takes the `points` cloud and mixes it in, in both `mapping` and `localization`:
+
+- Each cloud is moved to `odom`, cut to the height band and dropped onto the floor (one point per map cell). So a low curb or a table top the lidar plane misses becomes scan-like 2D points.
+- Every scan is matched together with the latest cloud (if its stamp is within 0.5 s; odometry covers the motion in between). The cloud gets half the matching points of the scan, because a narrow dense view would otherwise pull the match.
+- In `mapping`, cloud points are put into the map as occupied cells that lidar rays do not clear (the lidar cannot see that height). A cell seen once therefore stays, even if the thing is moved away.
+- With no scan for 1 s (a robot without a lidar), the cloud alone is matched. A camera sees little, so only the directions across the visible surfaces are held.
+- **Build the map and localize with the same inputs.** On a map made from the lidar alone, cloud points fall on free cells and lower the score; set `points_topic` to `""` there.
+
 ## Interface
 
 ### Topics
@@ -148,6 +158,7 @@ Every `tf_publish_period_sec` (when not `idle` and localized at least once), it 
 |---|---|---|---|---|
 | In | value of `scan_topic` (default `scan`) | `sensor_msgs/LaserScan` | `QOS_DEFAULT` | Lidar |
 | In | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | Map for localization |
+| In | value of `points_topic` (default `points`) | `sensor_msgs/PointCloud2` | `QOS_SENSOR_DATA` | What a depth camera sees now, in the sensor frame with the robot's own body removed (published by [srf-point-cloud-reconstruction](https://github.com/dooboostore-robotics/srf-point-cloud-reconstruction)). Optional |
 | In | `initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | `QOS_DEFAULT` | Manual/automatic initial pose |
 | In | `tf`, `tf_static` | `tf2_msgs/TFMessage` | `QOS_TF` / `QOS_TF_STATIC` | `odom → sensor`, `odom → tracking_frame` |
 | Out | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
@@ -161,7 +172,9 @@ Every `tf_publish_period_sec` (when not `idle` and localized at least once), it 
 | `map_frame` | string | `"map"` | | |
 | `odom_frame` | string | `"odom"` | | |
 | `tracking_frame` | string | `"base_footprint"` | | Body frame that initialpose refers to |
-| `scan_topic` | string | `"scan"` | | Read at construction only (read-only) |
+| `scan_topic` | string | `"scan"` | | Read at construction only (read-only). `""` = no lidar; `scan_topic` and `points_topic` cannot both be empty (the constructor throws) |
+| `points_topic` | string | `"points"` | | Read at construction only (read-only). `""` = lidar only |
+| `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | Height band (m, `odom` z) of the cloud points that are used; below is the floor, above is what the robot drives under |
 | `resolution` | double | `0.05` | > 0 | Cell size of a new map (m); a change applies from the next new map (mapping mode, reset, map load) |
 | `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period. Changing it rebuilds the timer |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period. Changing it rebuilds the timer |
@@ -195,7 +208,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
     }));
 ```
 
-[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) switches modes for you (`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). To switch directly, change `mode` via `cartographer_node/set_parameters`.
+[map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) switches modes for you (`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). To switch directly, change `mode` via `cartographer_node/set_parameters`.
 
 Status: `mode()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`.
 
@@ -209,15 +222,15 @@ Status: `mode()`, `scans()` (number of accepted scans), `rejected()`, `localized
 ## Caveats and limitations
 
 - Switching `mode` to `mapping` discards the current map and starts **a new one relative to the start point (the current odom origin)**.
-- On switching to `localization`, it sets `map_to_odom` to zero, assumes "map origin = current odom origin", and searches wide. If the robot is somewhere else, provide an `initialpose` ([map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) announces the saved pose automatically).
+- On switching to `localization`, it sets `map_to_odom` to zero, assumes "map origin = current odom origin", and searches wide. If the robot is somewhere else, provide an `initialpose` ([map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) announces the saved pose automatically).
 - Without TF between the scan, body, and odom, it does nothing.
 - With `tf_smoothing`, **smaller** values follow more slowly (0.1 = 10% each time). But 0 means "no smoothing (immediate)", so behavior is discontinuous near 0.
 - Maps with a rotated origin won't match.
 
 ## Related docs
 
-- [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) — map name management, mode switching, pose save/restore
-- [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_saver.md)
+- [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) — map name management, mode switching, pose save/restore
+- [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_saver.md)
 - [ekf](ekf.md) · [diff_drive_odometry](diff_drive_odometry.md) — `odom → base_footprint`
 - [frontier_explorer](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/frontier_explorer.md) — automatic exploration while mapping
 

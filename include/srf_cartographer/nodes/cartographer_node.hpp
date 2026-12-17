@@ -20,6 +20,13 @@ namespace srf_cartographer {
 // cartographer_ros 흉내 (2D): 라이다 스캔을 격자 지도에 맞춰(스캔 매칭) 로봇 위치를 바로잡고,
 // map -> odom TF를 낸다. odom -> base는 EKF가 내고 이 노드는 그 위에 map -> odom 하나만 얹는다.
 //
+// 입력 (오는 것을 다 섞는다 — mapping · localization 둘 다):
+//   scan_topic   LaserScan ("" = 안 쓴다). 올 때마다 매칭한다. 둘 중 하나는 있어야 한다 (둘 다 "" 면 생성자가 std::invalid_argument)
+//   points_topic PointCloud2 (센서 좌표 · 자기 몸은 뺀 것 — point_cloud_reconstruction 의 points. "" = 안 쓴다).
+//                높이 points_min_height ~ points_max_height (odom z) 의 점을 바닥에 내려 스캔 점과 함께 매칭 · 지도에 넣는다
+//                (라이다 평면에 안 걸리는 책상 상판 · 낮은 턱). 스캔이 안 오면 (라이다 없음) 이 점만으로 매칭한다.
+//   지도를 만들 때와 위치를 잡을 때 입력이 같아야 한다 — 라이다만으로 만든 지도 위에서 points 를 섞으면 지도에 없는 점이 점수를 깎는다.
+//
 // mode: idle / mapping / localization. mapping은 새 지도를 만들며 map 토픽(latch)으로 내고,
 // localization은 map_server가 낸 지도에 맞춰 위치만 고친다. /initialpose(2D Pose Estimate)를 받는다.
 class CartographerNode final : public srf_engine::Node {
@@ -49,6 +56,10 @@ class CartographerNode final : public srf_engine::Node {
 
  private:
   void on_scan(const srf_engine::msgs::LaserScan& scan);
+  void on_points(const srf_engine::msgs::PointCloud2& cloud);
+  // 매칭 · 지도 넣기: points 는 frame (stamp 의 자세) 좌표의 스캔 점. 그 시각 가까이 온 클라우드 점을 보탠다
+  void update(double stamp, const std::string& frame, const ScanPoints& points);
+  [[nodiscard]] std::optional<srf_engine::msgs::Transform> odom_from(const std::string& frame, double stamp);
   void on_map(const srf_engine::msgs::OccupancyGrid& map);
   void on_initial_pose(const srf_engine::msgs::PoseWithCovarianceStamped& message);
   void publish_map();
@@ -61,6 +72,9 @@ class CartographerNode final : public srf_engine::Node {
   srf_engine::Parameter<std::string> odom_frame_;
   srf_engine::Parameter<std::string> tracking_frame_;
   srf_engine::Parameter<std::string> scan_topic_;
+  srf_engine::Parameter<std::string> points_topic_;
+  srf_engine::Parameter<double> points_min_height_;
+  srf_engine::Parameter<double> points_max_height_;
   srf_engine::Parameter<double> resolution_;
   srf_engine::Parameter<double> map_publish_period_sec_;
   srf_engine::Parameter<double> tf_publish_period_sec_;
@@ -83,6 +97,11 @@ class CartographerNode final : public srf_engine::Node {
   Pose2 last_inserted_{0.0, 0.0, 0.0};
   Pose2 last_match_odom_{0.0, 0.0, 0.0};
   Pose2 tf_published_{0.0, 0.0, 0.0};
+  ScanPoints cloud_in_odom_;  // 마지막 클라우드를 바닥에 내린 점 (odom 좌표 — 스캔 시각의 센서 좌표로는 odom 으로 옮긴다)
+  double cloud_stamp_ = -1e9;
+  // 그 클라우드의 센서 자리 (odom) — 센서가 높이 구간 안에 있을 때만: 그래야 센서 → 점 사이가 그 구간에서 비었다고 할 수 있다
+  // shortcut: 구간 밖 (높이 뜬 드론) 에서 본 클라우드는 빈 칸을 못 그린다, 필요해지면 광선을 구간에 잘라 넣는다
+  std::optional<std::pair<double, double>> cloud_origin_in_odom_;
   bool has_last_inserted_ = false;
   bool has_last_match_ = false;
   bool localized_ = false;

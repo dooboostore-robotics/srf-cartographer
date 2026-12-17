@@ -39,12 +39,32 @@ void ProbabilityGrid::insert(std::pair<double, double> sensor, const std::vector
     add_line(start.first, start.second, end.first, end.second, misses);
   }
   for (const std::uint64_t key_value : misses) {
-    if (ends.find(key_value) == ends.end()) {
+    if (ends.find(key_value) == ends.end() && held_.find(key_value) == held_.end()) {
       add_key(key_value, kMiss);
     }
   }
   for (const std::uint64_t key_value : ends) {
     add_key(key_value, kHit);
+  }
+}
+
+void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor) {
+  std::unordered_set<std::uint64_t> ends;
+  std::unordered_set<std::uint64_t> misses;
+  for (const auto& hit : hits) {
+    const auto end = cell(hit.first, hit.second);
+    ends.insert(key(end.first, end.second));
+    if (sensor) {
+      const auto start = cell(sensor->first, sensor->second);
+      add_line(start.first, start.second, end.first, end.second, misses);
+    }
+  }
+  for (const std::uint64_t key_value : misses) {
+    if (ends.find(key_value) == ends.end() && held_.find(key_value) == held_.end()) add_key(key_value, kMiss);
+  }
+  for (const std::uint64_t key_value : ends) {
+    add_key(key_value, kHit);
+    held_.insert(key_value);
   }
 }
 

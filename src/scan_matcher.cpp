@@ -1,11 +1,34 @@
 #include "srf_cartographer/scan_matcher.hpp"
 
 #include <cmath>
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <unordered_set>
+
+#include "srf_engine/cloud_io.hpp"
+#include "srf_engine/math.hpp"
 
 namespace srf_cartographer {
 
 double wrap_angle(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
+
+ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& parent_from_cloud,
+                   double min_z, double max_z, double cell) {
+  std::vector<std::array<float, 3>> points;
+  std::vector<std::array<std::uint8_t, 3>> colors;
+  ScanPoints out;
+  if (!srf_engine::read_cloud(cloud, points, colors)) return out;
+  std::unordered_set<std::uint64_t> seen;
+  for (const auto& p : points) {
+    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+    const auto q = srf_engine::math::apply(parent_from_cloud, srf_engine::msgs::Vector3{p[0], p[1], p[2]});
+    if (q.z < min_z || q.z > max_z) continue;
+    const auto i = static_cast<std::int32_t>(std::floor(q.x / cell)), j = static_cast<std::int32_t>(std::floor(q.y / cell));
+    if (seen.insert((static_cast<std::uint64_t>(static_cast<std::uint32_t>(i)) << 32) | static_cast<std::uint32_t>(j)).second) out.emplace_back(q.x, q.y);
+  }
+  return out;
+}
 
 Pose2 compose(const Pose2& a, const Pose2& b) {
   const double c = std::cos(a[2]);

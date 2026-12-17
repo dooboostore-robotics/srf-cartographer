@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -36,6 +37,12 @@ class ProbabilityGrid {
   // sensor/hits는 같은 좌표계(보통 map)의 미터 단위다.
   void insert(std::pair<double, double> sensor, const std::vector<std::pair<double, double>>& hits);
 
+  // 라이다 평면에 안 걸리는 점 (클라우드에서 온 것 — 책상 상판 · 낮은 턱): 레이 없이 끝점 칸만 벽 쪽으로, 그리고 그 칸은 insert 가 빈 곳으로 깎지 않는다
+  // (라이다는 그 높이를 못 봐서 지나갈 때마다 지워 버린다).
+  // shortcut: 한 번 본 칸은 치워져도 지도에 남는다 (지울 근거가 없다), 움직이는 것이 남아 문제가 되면 클라우드 레이로 지운다
+  // sensor 를 주면 (센서가 그 높이 구간 안에 있을 때) sensor → 끝점 사이 칸을 빈 곳 쪽으로 — 라이다 없는 로봇 (드론) 의 지도에 빈 칸이 생긴다
+  void insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor = std::nullopt);
+
   // 닿은 칸을 모두 담는 가장 작은 사각형으로 OccupancyGrid를 만든다 (확률 0~100, 닿지 않은 칸 -1).
   [[nodiscard]] srf_engine::msgs::OccupancyGrid to_message(const srf_engine::msgs::Header& header) const;
 
@@ -60,6 +67,7 @@ class ProbabilityGrid {
 
   double resolution_;
   std::unordered_map<std::uint64_t, Entry> cells_;
+  std::unordered_set<std::uint64_t> held_;  // insert_points 가 넣은 칸
 };
 
 }  // namespace srf_cartographer

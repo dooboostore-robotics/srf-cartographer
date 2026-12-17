@@ -30,7 +30,7 @@ target_link_libraries(my_robot PRIVATE srf_cartographer::srf_cartographer)
 ## 언제 쓰나
 
 - 새 장소의 **지도를 만들 때**(`mode=mapping`).
-- 저장된 지도 위에서 **로봇이 어디 있는지** 계속 알고 싶을 때(`mode=localization`, [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md)/[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 가 지도를 publish).
+- 저장된 지도 위에서 **로봇이 어디 있는지** 계속 알고 싶을 때(`mode=localization`, [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server.md)/[map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 가 지도를 publish).
 - 바퀴 odometry 가 미끄러져도 정확한 map frame pose(`map → base_footprint`)가 필요한 navigation 에.
 
 ## 흐름도
@@ -122,7 +122,7 @@ flowchart TD
 | covariance 가 0 인 `initialpose` 를 받았을 때(화면에서 대충 클릭) | 평소 창 × 5 |
 | covariance 가 있는 `initialpose` | 위치: `max(linear_search_window, 3·σxy)`<br/>각도: `max(angular_search_window, 3·σyaw)` |
 
-`σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. 즉 covariance 가 작아도 탐색 범위가 평소 창보다 좁아지지는 않는다. 예를 들어 [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 가 σ 10 cm, 5° 로 저장된 pose 를 알려 주면, 위치는 `max(0.1, 0.3) = ±0.3 m`, 각도는 `max(6°, 15°) = ±15°` 를 탐색한다.
+`σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. 즉 covariance 가 작아도 탐색 범위가 평소 창보다 좁아지지는 않는다. 예를 들어 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 가 σ 10 cm, 5° 로 저장된 pose 를 알려 주면, 위치는 `max(0.1, 0.3) = ±0.3 m`, 각도는 `max(6°, 15°) = ±15°` 를 탐색한다.
 
 ### 4. initialpose
 
@@ -140,6 +140,16 @@ flowchart TD
 
 `tf_publish_period_sec` 마다(`idle` 이 아니고 한 번이라도 위치를 잡았을 때) 현재 시각을 stamp 로 `map → odom` 을 publish 한다. `tf_smoothing` 이 0 보다 크면 publish 할 때마다 이전 값에서 목표값 쪽으로 `tf_smoothing` 비율만큼만 움직인다.
 
+### 8. 포인트 클라우드 입력 (선택)
+
+lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `localization` 둘 다 같다.
+
+- 클라우드마다 `odom` 좌표로 옮겨 높이 구간만 남기고 바닥에 내린다(지도 셀마다 점 하나). lidar 평면에 안 걸리는 낮은 턱이나 책상 상판이 scan 과 같은 2D 점이 된다.
+- scan 이 올 때마다 가장 최근 클라우드를 같이 매칭한다(시각 차이가 0.5 s 안일 때. 그 사이 움직인 만큼은 odometry 가 맞춘다). 클라우드는 scan 의 절반만큼만 매칭 점을 받는다. 좁고 촘촘한 시야가 매칭을 끌고 가지 않게 하려는 것이다.
+- `mapping` 에서는 클라우드 점을 막힌 셀로 넣고, 그 셀은 lidar 레이가 지우지 않는다(lidar 는 그 높이를 못 본다). 그래서 한 번 본 셀은 물건을 치워도 남는다.
+- scan 이 1 s 동안 안 오면(lidar 가 없는 로봇) 클라우드만으로 매칭한다. 카메라는 보는 것이 적어, 보이는 면을 가로지르는 방향만 잡힌다.
+- **지도를 만들 때와 위치를 잡을 때 입력이 같아야 한다.** lidar 만으로 만든 지도에서는 클라우드 점이 빈 셀에 떨어져 점수를 깎는다. 그런 지도에서는 `points_topic` 을 `""` 로 둔다.
+
 ## 인터페이스
 
 ### Topic
@@ -148,6 +158,7 @@ flowchart TD
 |---|---|---|---|---|
 | 입력 | `scan_topic` 값(기본 `scan`) | `sensor_msgs/LaserScan` | `QOS_DEFAULT` | Lidar |
 | 입력 | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | localization 용 지도 |
+| 입력 | `points_topic` 값(기본 `points`) | `sensor_msgs/PointCloud2` | `QOS_SENSOR_DATA` | 뎁스 카메라가 지금 본 점. 센서 좌표이고 로봇 자기 몸은 뺀 것([srf-point-cloud-reconstruction](https://github.com/dooboostore-robotics/srf-point-cloud-reconstruction)이 발행). 없어도 된다 |
 | 입력 | `initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | `QOS_DEFAULT` | 수동/자동 초기 pose |
 | 입력 | `tf`, `tf_static` | `tf2_msgs/TFMessage` | `QOS_TF` / `QOS_TF_STATIC` | `odom → sensor`, `odom → tracking_frame` |
 | 출력 | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
@@ -161,7 +172,9 @@ flowchart TD
 | `map_frame` | string | `"map"` | | |
 | `odom_frame` | string | `"odom"` | | |
 | `tracking_frame` | string | `"base_footprint"` | | initialpose 가 가리키는 몸체 frame |
-| `scan_topic` | string | `"scan"` | | 생성할 때만 읽음 (읽기 전용) |
+| `scan_topic` | string | `"scan"` | | 생성할 때만 읽음 (읽기 전용). `""` 이면 lidar 없음. `scan_topic` 과 `points_topic` 을 둘 다 비울 수는 없다(생성자가 예외를 던진다) |
+| `points_topic` | string | `"points"` | | 생성할 때만 읽음 (읽기 전용). `""` 이면 lidar 만 쓴다 |
+| `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | 쓰는 클라우드 점의 높이 구간(m, `odom` z). 아래는 바닥, 위는 로봇이 밑으로 지나가는 것 |
 | `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
 | `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기. 바꾸면 타이머를 다시 만든다 |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기. 바꾸면 타이머를 다시 만든다 |
@@ -195,7 +208,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
     }));
 ```
 
-[map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 가 모드를 대신 바꿔 준다(`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). 직접 바꾸려면 `cartographer_node/set_parameters` 로 `mode` 를 바꾼다.
+[map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 가 모드를 대신 바꿔 준다(`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). 직접 바꾸려면 `cartographer_node/set_parameters` 로 `mode` 를 바꾼다.
 
 상태: `mode()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`.
 
@@ -209,15 +222,15 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 ## 주의 사항과 한계
 
 - `mode` 를 `mapping` 으로 바꾸면 현재 지도를 버리고 **시작점(현재 odom origin) 기준의 새 지도**를 시작한다.
-- `localization` 으로 바꾸면 `map_to_odom` 을 0 으로 두고 "지도 origin = 현재 odom origin" 이라고 가정한 채 넓게 탐색한다. 로봇이 다른 곳에 있으면 `initialpose` 를 준다([map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) 는 저장된 pose 를 자동으로 알려 준다).
+- `localization` 으로 바꾸면 `map_to_odom` 을 0 으로 두고 "지도 origin = 현재 odom origin" 이라고 가정한 채 넓게 탐색한다. 로봇이 다른 곳에 있으면 `initialpose` 를 준다([map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 는 저장된 pose 를 자동으로 알려 준다).
 - scan, 몸체, odom 사이의 TF 가 없으면 아무것도 하지 않는다.
 - `tf_smoothing` 은 값이 **작을수록** 더 천천히 따라간다(0.1 = 매번 10%). 하지만 0 은 "smoothing 없음(바로 적용)" 이라서 0 근처에서 동작이 불연속이다.
 - origin 이 회전된 지도는 맞지 않는다.
 
 ## 관련 문서
 
-- [map_catalog](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_catalog.md) — 지도 이름 관리, 모드 전환, pose 저장/복원
-- [map_server](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/map_saver.md)
+- [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) — 지도 이름 관리, 모드 전환, pose 저장/복원
+- [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_saver.md)
 - [ekf](ekf.md) · [diff_drive_odometry](diff_drive_odometry.md) — `odom → base_footprint`
 - [frontier_explorer](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/frontier_explorer.md) — mapping 중 자동 탐사
 

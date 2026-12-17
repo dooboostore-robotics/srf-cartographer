@@ -13,6 +13,11 @@ using ScanPoints = std::vector<std::pair<double, double>>;
 
 double wrap_angle(double angle);
 
+// 클라우드 (x · y · z, 자기 좌표) 를 parent 좌표로 옮겨 높이 min_z ~ max_z 의 점만 바닥에 내린다 (cell 칸마다 점 하나) —
+// 카메라가 본 것을 라이다 스캔처럼 쓴다. 바닥 (min_z 아래) 과 로봇이 밑으로 지나가는 것 (max_z 위) 은 뺀다.
+ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& parent_from_cloud,
+                   double min_z, double max_z, double cell);
+
 // a 좌표계 안의 b를 a의 부모 좌표계로.
 Pose2 compose(const Pose2& a, const Pose2& b);
 
