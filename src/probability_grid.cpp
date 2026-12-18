@@ -48,9 +48,11 @@ void ProbabilityGrid::insert(std::pair<double, double> sensor, const std::vector
   }
 }
 
-void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor) {
+void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor,
+                                    const std::vector<std::pair<double, double>>& floor) {
   std::unordered_set<std::uint64_t> ends;
   std::unordered_set<std::uint64_t> misses;
+  std::unordered_set<std::uint64_t> bare;  // 바닥이 보인 칸
   for (const auto& hit : hits) {
     const auto end = cell(hit.first, hit.second);
     ends.insert(key(end.first, end.second));
@@ -59,8 +61,21 @@ void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>
       add_line(start.first, start.second, end.first, end.second, misses);
     }
   }
-  for (const std::uint64_t key_value : misses) {
-    if (ends.find(key_value) == ends.end() && held_.find(key_value) == held_.end()) add_key(key_value, kMiss);
+  if (sensor) {
+    const auto start = cell(sensor->first, sensor->second);
+    for (const auto& seen : floor) {  // 바닥이 보인 곳: 거기까지 · 그 칸도 비었다
+      const auto end = cell(seen.first, seen.second);
+      add_line(start.first, start.second, end.first, end.second, misses);
+      bare.insert(key(end.first, end.second));
+    }
+  }
+  for (const std::uint64_t key_value : misses) {  // 광선이 지나간 칸: 넣은 칸 (held_) 은 안 깎는다 — 광선이 낮은 물체 위로 지나갔을 수 있다
+    if (ends.find(key_value) == ends.end() && bare.find(key_value) == bare.end() && held_.find(key_value) == held_.end()) add_key(key_value, kMiss);
+  }
+  for (const std::uint64_t key_value : bare) {  // 바닥이 보인 바로 그 칸: 넣은 칸도 깎는다 (잘못 찍힌 점 — 깊이 노이즈 · 뜬 바닥 — 이 다시 보면 지워진다), 빈 곳 쪽이 되면 보호도 푼다
+    if (ends.find(key_value) != ends.end()) continue;
+    add_key(key_value, kMiss);
+    if (cells_[key_value].log_odds < 0.0) held_.erase(key_value);
   }
   for (const std::uint64_t key_value : ends) {
     add_key(key_value, kHit);
@@ -121,7 +136,8 @@ srf_engine::msgs::OccupancyGrid ProbabilityGrid::to_message(const srf_engine::ms
 ProbabilityGrid ProbabilityGrid::from_message(const srf_engine::msgs::OccupancyGrid& grid) {
   ProbabilityGrid made(grid.info.resolution);
   const auto& info = grid.info;
-  if (info.width == 0 || info.height == 0) {
+  if (info.width == 0 || info.height == 0 || !(info.resolution > 0.0) ||
+      grid.data.size() < static_cast<std::size_t>(info.width) * info.height) {  // 밖에서 온 메시지: 크기를 믿지 않는다
     return made;
   }
   for (std::uint32_t j = 0; j < info.height; ++j) {

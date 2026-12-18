@@ -32,6 +32,11 @@ class ProbabilityGrid {
   // (x, y)에서 벽일 확률을 둘레 네 칸 중심에서 이중선형 보간한다 (스캔 매칭 점수가 칸 경계에서 계단처럼
   // 튀지 않게). 모르는 칸은 0.5.
   [[nodiscard]] double probability(double x, double y) const;
+  // 그 점이 든 칸 하나의 확률 (보간 없이)
+  [[nodiscard]] double probability_at(double x, double y) const {
+    const auto [i, j] = cell(x, y);
+    return probability_cell(i, j);
+  }
 
   // 센서 위치에서 각 끝점까지 레이를 그어, 지나간 칸은 빈 곳 쪽으로, 끝점 칸은 벽 쪽으로.
   // sensor/hits는 같은 좌표계(보통 map)의 미터 단위다.
@@ -39,9 +44,11 @@ class ProbabilityGrid {
 
   // 라이다 평면에 안 걸리는 점 (클라우드에서 온 것 — 책상 상판 · 낮은 턱): 레이 없이 끝점 칸만 벽 쪽으로, 그리고 그 칸은 insert 가 빈 곳으로 깎지 않는다
   // (라이다는 그 높이를 못 봐서 지나갈 때마다 지워 버린다).
-  // shortcut: 한 번 본 칸은 치워져도 지도에 남는다 (지울 근거가 없다), 움직이는 것이 남아 문제가 되면 클라우드 레이로 지운다
+  // 그 칸을 지우는 것은 같은 센서가 그 칸의 바닥을 봤을 때뿐이다 (floor) — 빈 곳 쪽으로 넘어가면 보호도 푼다. 지나가는 광선은 못 지운다 (낮은 물체 위로 지나갔을 수 있다)
   // sensor 를 주면 (센서가 그 높이 구간 안에 있을 때) sensor → 끝점 사이 칸을 빈 곳 쪽으로 — 라이다 없는 로봇 (드론) 의 지도에 빈 칸이 생긴다
-  void insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor = std::nullopt);
+  // floor: 바닥이 보인 점 — sensor 에서 거기까지와 그 칸을 빈 곳 쪽으로 (벽이 안 보이는 방 한가운데도 빈 칸이 된다)
+  void insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor = std::nullopt,
+                     const std::vector<std::pair<double, double>>& floor = {});
 
   // 닿은 칸을 모두 담는 가장 작은 사각형으로 OccupancyGrid를 만든다 (확률 0~100, 닿지 않은 칸 -1).
   [[nodiscard]] srf_engine::msgs::OccupancyGrid to_message(const srf_engine::msgs::Header& header) const;

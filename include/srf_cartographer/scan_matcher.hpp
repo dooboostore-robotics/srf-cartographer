@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <array>
+#include <functional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,8 +19,39 @@ double wrap_angle(double angle);
 
 // 클라우드 (x · y · z, 자기 좌표) 를 parent 좌표로 옮겨 높이 min_z ~ max_z 의 점만 바닥에 내린다 (cell 칸마다 점 하나) —
 // 카메라가 본 것을 라이다 스캔처럼 쓴다. 바닥 (min_z 아래) 과 로봇이 밑으로 지나가는 것 (max_z 위) 은 뺀다.
+// 클라우드에서 뺄 영역 (자기 몸 · 사용자가 정한 곳): TF 프레임 frame 에 붙은 상자 — 그 프레임이 움직이면 (팔 · 그리퍼) 같이 따라간다.
+//   글로 적는 꼴 (파라미터): "프레임:가운데x,y,z,크기x,y,z;프레임:…" 예) "end_effector_link:0,0,0,0.16,0.16,0.08;base_link:0,0,0.1,0.4,0.35,0.3"
+struct ExcludeBox {
+  std::string frame;
+  std::array<double, 3> center{}, size{};
+};
+std::optional<std::vector<ExcludeBox>> parse_exclude_boxes(const std::string& text);  // 꼴이 틀리면 nullopt. "" 는 빈 목록
+// 그 순간 클라우드 좌표에서 본 상자 (노드가 TF 로 채운다)
+struct CloudBox {
+  srf_engine::msgs::Transform box_from_cloud;
+  std::array<double, 3> center{}, half{};
+  [[nodiscard]] bool holds(double x, double y, double z) const;  // 클라우드 좌표의 점이 상자 안인가
+};
+
+using PointFilter = std::function<bool(double x, double y, double z)>;
+
+// project 가 거른 (자기 몸 · 최소 거리) 뒤의 3D 점 (parent 좌표, 높이로는 안 거른다) — 3D 지도 (map_surface) 를 쌓을 때. colors 는 구름에 색이 있을 때만
+struct SurfacePoints {
+  std::vector<std::array<float, 3>> points;
+  std::vector<std::array<std::uint8_t, 3>> colors;
+};
+
 ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& parent_from_cloud,
-                   double min_z, double max_z, double cell);
+                   double min_z, double max_z, double cell, double floor_slope = 0.0,  // floor_slope: 센서에서 1 m 멀어질 때마다 아래 높이를 이만큼 올린다
+                   ScanPoints* floor_seen = nullptr,  // 주면: 그 높이 아래로 보인 점 (바닥) 을 칸마다 하나씩 담는다
+                   double min_range = 0.0,
+                   const PointFilter& exclude = {},
+                   SurfacePoints* surface = nullptr);  // 참을 주는 점 (클라우드 좌표) 은 버린다 — 자기 몸 · 정해 둔 영역  // 센서에서 이보다 가까운 점은 버린다 (자기 몸 — 팔 · 그리퍼, 깊이 카메라의 최소 거리 안쪽 노이즈)
+
+// 점들이 이루는 벽의 방향 (직각인 벽들은 같은 방향으로 친다 — 90° 마다 같다): 점마다 둘레 radius 안 이웃의 선 방향을 구해 4 배각으로 평균한다.
+//   {방향 (rad, [0, π/2)), 뾰족함 (0 ~ 1: 선들이 한 방향 · 그 직각으로만 서 있을수록 1)}. 선을 이루는 점이 모자라면 nullopt
+//   쓰임: 지도의 벽 방향과 지금 보이는 벽 방향의 차이 = 로봇 방향 — 시야가 좁아도 (벽 한 조각) 쌓이는 오차 없이 나온다
+std::optional<std::pair<double, double>> wall_direction(const ScanPoints& points, double radius = 0.25);
 
 // a 좌표계 안의 b를 a의 부모 좌표계로.
 Pose2 compose(const Pose2& a, const Pose2& b);
@@ -33,5 +68,10 @@ double score(const ProbabilityGrid& grid, const ScanPoints& points, const Pose2&
 std::pair<Pose2, double> match(const ProbabilityGrid& grid, const ScanPoints& points, const Pose2& guess,
                                double linear_window = 0.1, double angular_window = 0.1,
                                double translation_weight = 0.0, double rotation_weight = 0.0);
+
+// 매칭이 준 자세에서 점으로 알 수 없는 쪽 보정을 뺀다: 점 (센서 좌표) 이 한 직선 — 평평한 벽 한 면 — 위에만 있으면 그 벽을 따라가는 쪽 자리는 정해지지 않는다.
+// 좁은 시야의 카메라는 자주 그렇고, 그쪽 보정을 그대로 받으면 매칭마다 조금씩 밀린 것이 쌓인다 (시뮬: 카메라만 SLAM 끝 오차 7 ~ 14 cm → 2 cm).
+// 벽에 수직인 쪽 보정과 방향은 그대로 둔다. 모서리 · 벽 두 면이 보이면 found 그대로.
+Pose2 observable_correction(const Pose2& predicted, const Pose2& found, const ScanPoints& points);
 
 }  // namespace srf_cartographer

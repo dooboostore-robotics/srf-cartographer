@@ -1,5 +1,6 @@
 #pragma once
 
+#include <unordered_map>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -7,12 +8,16 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
+#include "srf_cartographer/visual_odometry.hpp"
 #include "srf_engine/msgs.hpp"
 #include "srf_engine/node.hpp"
 #include "srf_tf/buffer.hpp"
+#include "srf_tf/robot_body.hpp"
 #include "srf_tf/tf_topics.hpp"
 
 namespace srf_cartographer {
@@ -57,12 +62,15 @@ class CartographerNode final : public srf_engine::Node {
  private:
   void on_scan(const srf_engine::msgs::LaserScan& scan);
   void on_points(const srf_engine::msgs::PointCloud2& cloud);
+  // 시각 주행거리계 (visual_odometry.hpp): 색 점 구름에서 본 움직임이 odom 과 다른 만큼 map → odom 을 바로 고친다 (도는 동안 odom 이 틀려도 자세가 안 밀린다)
+  void on_visual(const srf_engine::msgs::PointCloud2& cloud);
   // 매칭 · 지도 넣기: points 는 frame (stamp 의 자세) 좌표의 스캔 점. 그 시각 가까이 온 클라우드 점을 보탠다
   void update(double stamp, const std::string& frame, const ScanPoints& points);
   [[nodiscard]] std::optional<srf_engine::msgs::Transform> odom_from(const std::string& frame, double stamp);
   void on_map(const srf_engine::msgs::OccupancyGrid& map);
   void on_initial_pose(const srf_engine::msgs::PoseWithCovarianceStamped& message);
   void publish_map();
+  void publish_surface();  // 3D 지도 (map_surface_topic) — 바뀌었고 kSurfacePeriod 가 지났으면
   void publish_tf();
   void set_mode(const std::string& mode);
   [[nodiscard]] bool moved(const Pose2& pose) const;  // mutex를 잡은 채로 부른다
@@ -73,8 +81,49 @@ class CartographerNode final : public srf_engine::Node {
   srf_engine::Parameter<std::string> tracking_frame_;
   srf_engine::Parameter<std::string> scan_topic_;
   srf_engine::Parameter<std::string> points_topic_;
+  srf_engine::Parameter<std::string> visual_topic_;  // 색 점 구름 (x y z rgb, 센서가 낸 그대로). "" = 시각 주행거리계를 안 쓴다 (계산도 안 한다)
+  // 아래는 on_visual 만 쓴다 (구독 하나의 콜백은 차례로 온다)
+  VisualFrame visual_key_;                    // 기준 장 (키프레임): 겹치는 동안은 이 장과 견준다 — 장마다 이어 붙이는 것보다 덜 밀리고, 서 있으면 전혀 안 밀린다
+  Pose2 visual_key_pose_{0.0, 0.0, 0.0};      // 그 장을 찍은 base 자세 (영상으로 고친 odom 좌표)
+  bool has_visual_key_ = false;
+  std::mutex visual_mutex_;  // on_visual 과 write_state · load_state 서비스 사이
+  // 불러온 지도의 랜드마크 (map 좌표에 고정): 위치 잡기 때 그 곁을 지나면 map 자세를 바로 이 장에 맞춘다. 새 지도를 만들기 시작하면 비운다
+  std::vector<VisualLandmark> map_landmarks_;
+  std::size_t map_landmark_hits_ = 0;
+  double map_landmark_tried_ = -1.0;  // 마지막으로 견줘 본 시각
+  std::vector<VisualLandmark> visual_landmarks_;  // 지나온 기준 장과 그 자세 — 다시 그곳을 보면 여기에 맞춘다
+  std::size_t visual_revisits_ = 0;
+  srf_engine::msgs::Transform visual_mount_;  // 지난 장의 base → 카메라 (팔이 움직였나)
+  double visual_seen_ = -1.0;                 // 마지막으로 본 장의 시각
+  Pose2 visual_correction_{0.0, 0.0, 0.0};    // 영상으로 고친 odom 좌표에서 본 odom 좌표 (지금까지 고친 만큼)
+  std::size_t visual_frames_ = 0, visual_tracked_ = 0;
+  double visual_stamp_ = -1.0;                // 영상으로 움직임을 구한 마지막 시각 (mutex_)
   srf_engine::Parameter<double> points_min_height_;
+  // 3D 지도: SLAM (mapping) 중 받은 구름을 map 좌표 칸 (map_surface_resolution) 마다 한 점으로 쌓아 map_surface_topic 으로 낸다 ("" = 안 쌓는다).
+  //   map_saver 가 지도와 함께 surface.ply 로 적고, map_server 가 불러올 때 map_surface_loaded 로 낸다 — costmap voxel_layer · viz 3D 가 쓴다
+  srf_engine::Parameter<std::string> map_surface_topic_;
+  srf_engine::Parameter<double> map_surface_resolution_;
+  SurfacePoints cloud3d_in_odom_;  // 마지막 구름의 3D 점 (odom) — 지도에 넣을 때 한 번 쓴다 (mutex_)
+  bool cloud3d_fresh_ = false;
+  // shortcut: 쌓은 점은 넣을 때의 map 자세로 고정 — 뒤의 보정 (되돌아와 맞추기) 으로 옮기지 않고, 치운 물건도 지우지 않는다. 벽이 두 겹으로 보이면 다시 계산한다
+  std::unordered_map<std::uint64_t, std::pair<std::array<float, 3>, std::array<std::uint8_t, 3>>> surface_;  // (mutex_)
+  bool surface_dirty_ = false;
+  double surface_published_ = -1e9;
   srf_engine::Parameter<double> points_max_height_;
+  srf_engine::Parameter<double> body_clear_radius_;  // 지도를 만들 때 로봇 둘레 이 반경을 빈 칸으로 (0 = 안 한다) — 발밑을 못 보는 센서 (카메라) 만 쓸 때
+  srf_engine::Parameter<double> points_floor_slope_;
+  srf_engine::Parameter<std::string> points_exclude_boxes_;  // 클라우드에서 뺄 상자들 (scan_matcher.hpp ExcludeBox 의 글 꼴). 실행 중에 바꿀 수 있다
+  std::atomic<bool> exclude_warned_{false};
+  [[nodiscard]] std::vector<CloudBox> exclude_boxes(const std::string& cloud_frame, double stamp);  // 그 시각의 TF 로 클라우드 좌표에 놓는다
+  [[nodiscard]] PointFilter exclude_filter(const std::string& cloud_frame, double stamp);  // 상자 + 자기 몸 모양 (뺄 것이 없으면 빈 함수)
+  srf_engine::Parameter<double> points_self_filter_padding_;  // 자기 몸 (URDF 충돌 모양) 을 이만큼 부풀려 그 안의 클라우드 점을 버린다. 0 = 안 거른다
+  srf_engine::Parameter<std::string> package_path_;
+  std::shared_ptr<const std::vector<srf_tf::BodyShape>> body_;  // robot_description 에서 (mutex_)
+  srf_engine::Parameter<double> points_min_range_;  // 센서에서 이보다 가까운 점은 버린다 (자기 몸 · 최소 거리 안쪽 노이즈) — 센서가 낸 구름을 그대로 받을 때
+  srf_engine::Parameter<bool> wall_yaw_lock_;  // 벽 방향으로 방향을 잡는다 (직각 벽이 있는 실내 · 시야가 좁은 센서) — scan_matcher 의 wall_direction
+  std::optional<double> wall_reference_;  // 지도의 벽 방향 (rad, mod 90°)
+  const ProbabilityGrid* wall_reference_grid_ = nullptr;  // 그 기준을 구한 지도 (바뀌면 다시 구한다)
+  std::size_t wall_locks_ = 0;  // 벽 방향으로 잡은 횟수  // 센서에서 1 m 멀어질 때마다 points_min_height 를 이만큼 올린다 (센서 자세 오차로 뜬 먼 바닥을 벽으로 안 본다)
   srf_engine::Parameter<double> resolution_;
   srf_engine::Parameter<double> map_publish_period_sec_;
   srf_engine::Parameter<double> tf_publish_period_sec_;
@@ -101,8 +150,10 @@ class CartographerNode final : public srf_engine::Node {
   double cloud_stamp_ = -1e9;
   // 그 클라우드의 센서 자리 (odom) — 센서가 높이 구간 안에 있을 때만: 그래야 센서 → 점 사이가 그 구간에서 비었다고 할 수 있다
   // shortcut: 구간 밖 (높이 뜬 드론) 에서 본 클라우드는 빈 칸을 못 그린다, 필요해지면 광선을 구간에 잘라 넣는다
+  ScanPoints cloud_floor_in_odom_;  // 마지막 클라우드가 바닥을 본 점 (odom 좌표) — 거기까지 빈 칸
   std::optional<std::pair<double, double>> cloud_origin_in_odom_;
   bool has_last_inserted_ = false;
+  int no_wall_frames_ = 0;  // 맞출 점이 없던 장이 이어진 수 (mutex_)
   bool has_last_match_ = false;
   bool localized_ = false;
   srf_engine::Parameter<double> translation_delta_cost_weight_;  // 예상 위치에서 벗어난 만큼 점수 깎기 (0 = 없음)

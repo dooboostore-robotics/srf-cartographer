@@ -175,6 +175,13 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `scan_topic` | string | `"scan"` | | Read at construction only (read-only). `""` = no lidar; `scan_topic` and `points_topic` cannot both be empty (the constructor throws) |
 | `points_topic` | string | `"points"` | | Read at construction only (read-only). `""` = lidar only |
 | `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | Height band (m, `odom` z) of the cloud points that are used; below is the floor, above is what the robot drives under |
+| `body_clear_radius` | double | `0.0` | | While mapping, mark the cells within this radius (m) of the robot as free (0 = off). For robots whose only sensor cannot see under itself (a camera): the path it drove stays unknown otherwise |
+| `visual_topic` | string | `""` | ✓ | Visual odometry: a colored point cloud (x y z rgb, as the sensor publishes it). Features seen in two clouds give the motion between them, and where it differs from odom, map → odom is corrected at once — turning no longer twists the pose when odom is off. Empty = off (nothing is computed) |
+| `wall_yaw_lock` | bool | `false` | | Take the heading from the direction of the walls: the map's wall direction (mod 90°) minus the direction of the walls in view. No error accumulates over turns, for rooms with right-angled walls and a narrow sensor. Ignored when it differs from the expected heading by more than 8° |
+| `points_self_filter_padding` | double | `0.0` | | Drop cloud points on the robot's own body: each URDF link's collision shape (from `robot_description`), inflated by this much (m), placed by TF at the cloud's stamp — arm and gripper included. `0` = off. `package_path` (read-only) is where `package://` meshes are found |
+| `points_exclude_boxes` | string | `""` | | Regions to drop from the cloud (the robot's own body, or any area you choose): boxes attached to TF frames, so a box on an arm or gripper link follows it. Format `frame:cx,cy,cz,sx,sy,sz;frame:…` (center and size in that frame, m), e.g. `end_effector_link:0,0,0,0.16,0.16,0.08;base_link:0,0,0.1,0.4,0.35,0.3`. Also keeps visual odometry from tracking the robot's own parts |
+| `points_min_range` | double | `0.0` | | Cloud points nearer the sensor than this are dropped (the robot's own arm or gripper, noise inside a depth camera's minimum range). Set it when `points_topic` is the sensor's own cloud instead of a self-filtered one |
+| `points_floor_slope` | double | `0.0` | | Raise the lower bound by this much per metre from the sensor (tan of the sensor's tilt error): a slightly tilted camera sees the far floor lifted, which would be drawn as walls |
 | `resolution` | double | `0.05` | > 0 | Cell size of a new map (m); a change applies from the next new map (mapping mode, reset, map load) |
 | `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period. Changing it rebuilds the timer |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period. Changing it rebuilds the timer |
@@ -189,6 +196,18 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `match_every` | int | `1` | ≥ 1 | Process every Nth scan |
 | `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 applies immediately |
 | `mode` | string | `"mapping"` | `idle`·`mapping`·`localization` | Changeable at runtime |
+
+### Services
+
+| Name | Request → response | What it does |
+|------|--------------------|--------------|
+| `<node>/write_state` | `String` (file path) → `Bool` | Writes the visual landmarks (the keyframes `visual_topic` collected, with their map poses) to a file. map_catalog calls it with `<map folder>/slam_state.bin` when it saves a map (the place of `write_state` in ROS 2 cartographer) |
+| `<node>/load_state` | `String` (file path) → `Bool` | Reads that file as landmarks fixed in the map: in localization, passing near one (once a second, the three nearest) snaps the map pose to it, so the robot is localized right after a map load even with no wall in view. A missing file means no landmarks |
+
+### Camera-only notes (measured in simulation)
+
+- When the matched points lie on one flat wall, the correction along that wall is dropped (`observable_correction`): a narrow view cannot tell that position, and taking it lets small slides pile up match after match. End error of a SLAM loop went from 7–14 cm to about 2 cm.
+- A camera that sees only the floor has no points to match against the map (walls). After about 5 s of that the node warns. Raising the camera to look ahead cuts the frames with no wall from hundreds to three or four.
 
 ## Example
 

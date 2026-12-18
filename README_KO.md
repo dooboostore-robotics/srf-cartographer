@@ -175,6 +175,13 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `scan_topic` | string | `"scan"` | | 생성할 때만 읽음 (읽기 전용). `""` 이면 lidar 없음. `scan_topic` 과 `points_topic` 을 둘 다 비울 수는 없다(생성자가 예외를 던진다) |
 | `points_topic` | string | `"points"` | | 생성할 때만 읽음 (읽기 전용). `""` 이면 lidar 만 쓴다 |
 | `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | 쓰는 클라우드 점의 높이 구간(m, `odom` z). 아래는 바닥, 위는 로봇이 밑으로 지나가는 것 |
+| `body_clear_radius` | double | `0.0` | | 지도를 만들 때 로봇 둘레 이 반경(m)을 빈 칸으로(0 = 안 함). 발밑을 못 보는 센서(카메라)만 쓰는 로봇: 안 그러면 지나온 길이 모름으로 남는다 |
+| `visual_topic` | string | `""` | ✓ | 시각 주행거리계: 색 점 구름 (x y z rgb, 센서가 낸 그대로). 두 장에서 같은 곳 (특징점) 을 찾아 그 사이 움직임을 구하고, odom 과 다른 만큼 map → odom 을 바로 고친다 — odom 이 틀려도 돌 때 자세가 안 틀어진다. 비우면 끈다 (계산도 안 한다) |
+| `wall_yaw_lock` | bool | `false` | | 벽 방향으로 방향을 잡는다: 지도의 벽 방향(90° 마다 같다)에서 지금 보이는 벽 방향을 뺀 것. 돌아도 오차가 안 쌓인다 — 직각 벽이 있는 실내 · 시야가 좁은 센서용. 예상 방향과 8° 넘게 다르면 안 쓴다 |
+| `points_self_filter_padding` | double | `0.0` | | 자기 몸에 찍힌 클라우드 점을 버린다: URDF 링크마다 충돌 모양 (`robot_description`) 을 이만큼 (m) 부풀려 그 시각의 TF 로 놓는다 — 팔 · 그리퍼 포함. `0` = 끈다. `package_path` (읽기 전용) 는 `package://` 메시를 찾는 폴더 |
+| `points_exclude_boxes` | string | `""` | | 클라우드에서 뺄 영역 (자기 몸 · 사용자가 정한 곳): TF 프레임에 붙은 상자라 팔 · 그리퍼 링크에 달면 같이 따라간다. 꼴 `프레임:가운데x,y,z,크기x,y,z;프레임:…` (그 프레임 좌표, m), 예) `end_effector_link:0,0,0,0.16,0.16,0.08;base_link:0,0,0.1,0.4,0.35,0.3`. 시각 주행거리계도 그 안에서는 특징점을 안 뽑는다 |
+| `points_min_range` | double | `0.0` | | 센서에서 이보다 가까운 클라우드 점은 버린다 (자기 팔 · 그리퍼, 깊이 카메라 최소 거리 안쪽의 노이즈). `points_topic` 에 자기 몸을 뺀 구름이 아니라 센서가 낸 구름을 그대로 줄 때 쓴다 |
+| `points_floor_slope` | double | `0.0` | | 센서에서 1 m 멀어질 때마다 아래 높이를 이만큼 올린다(센서 기울기 오차의 tan). 살짝 기운 카메라는 먼 바닥이 떠 보여 벽으로 찍힌다 |
 | `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
 | `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기. 바꾸면 타이머를 다시 만든다 |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기. 바꾸면 타이머를 다시 만든다 |
@@ -189,6 +196,18 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `match_every` | int | `1` | ≥ 1 | N 번째 scan 마다 처리 |
 | `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 이면 바로 적용 |
 | `mode` | string | `"mapping"` | `idle`·`mapping`·`localization` | 실행 중 변경 가능 |
+
+### Service
+
+| 이름 | 요청 → 응답 | 하는 일 |
+|------|-------------|---------|
+| `<node>/write_state` | `String` (파일 경로) → `Bool` | 영상 랜드마크 (`visual_topic` 이 쌓은 기준 장과 그 map 자세) 를 파일로. map_catalog 가 지도를 저장할 때 `<지도 폴더>/slam_state.bin` 으로 부른다 (ROS 2 cartographer 의 `write_state` 자리) |
+| `<node>/load_state` | `String` (파일 경로) → `Bool` | 그 파일을 읽어 지도에 고정된 랜드마크로 둔다 — localization 중 그 곁을 지나면 (1 초에 한 번, 가까운 세 장) map 자세를 그 장에 맞춘다. 지도를 불러온 직후 벽이 안 보여도 자리가 잡힌다. 파일이 없으면 랜드마크 없이 간다 |
+
+### 카메라만 쓸 때 (시뮬에서 잰 값)
+
+- 매칭 점이 평평한 벽 한 면뿐이면 그 벽을 따라가는 쪽 보정은 버린다 (`observable_correction`): 좁은 시야에서는 그쪽 자리가 점으로 정해지지 않아, 그대로 받으면 매칭마다 밀린 것이 쌓인다. SLAM 한 바퀴 끝 오차 7 ~ 14 cm → 약 2 cm.
+- 카메라가 바닥만 보면 지도 (벽) 에 맞출 점이 없다. 5 초쯤 이어지면 경고를 낸다. 카메라를 정면으로 들면 벽이 안 보이는 장이 수백 장 → 서너 장으로 준다.
 
 ## 예제
 

@@ -44,6 +44,7 @@ add_library(srf_cartographer STATIC
   src/nodes/cartographer_node.cpp
   src/probability_grid.cpp
   src/scan_matcher.cpp
+  src/visual_odometry.cpp
 )
 add_library(srf_cartographer::srf_cartographer ALIAS srf_cartographer)
 target_include_directories(srf_cartographer PUBLIC
