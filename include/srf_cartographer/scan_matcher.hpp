@@ -46,7 +46,10 @@ ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine:
                    ScanPoints* floor_seen = nullptr,  // 주면: 그 높이 아래로 보인 점 (바닥) 을 칸마다 하나씩 담는다
                    double min_range = 0.0,
                    const PointFilter& exclude = {},
-                   SurfacePoints* surface = nullptr);  // 참을 주는 점 (클라우드 좌표) 은 버린다 — 자기 몸 · 정해 둔 영역  // 센서에서 이보다 가까운 점은 버린다 (자기 몸 — 팔 · 그리퍼, 깊이 카메라의 최소 거리 안쪽 노이즈)
+                   SurfacePoints* surface = nullptr,
+                   double max_range = 0.0);  // 센서에서 이보다 먼 점은 버린다 (0 = 상한 없음) — 깊이 카메라의 먼 잡음이 벽 너머까지 빈칸 광선을 긋는다
+//   exclude: 참을 주는 점 (클라우드 좌표) 은 버린다 — 자기 몸 · 정해 둔 영역
+//   min_range: 센서에서 이보다 가까운 점은 버린다 (자기 몸 — 팔 · 그리퍼, 깊이 카메라의 최소 거리 안쪽 노이즈)
 
 // 점들이 이루는 벽의 방향 (직각인 벽들은 같은 방향으로 친다 — 90° 마다 같다): 점마다 둘레 radius 안 이웃의 선 방향을 구해 4 배각으로 평균한다.
 //   {방향 (rad, [0, π/2)), 뾰족함 (0 ~ 1: 선들이 한 방향 · 그 직각으로만 서 있을수록 1)}. 선을 이루는 점이 모자라면 nullopt

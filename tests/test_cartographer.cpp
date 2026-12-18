@@ -1,3 +1,5 @@
+#include <thread>
+#include "srf_tf/tf_topics.hpp"
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -8,6 +10,7 @@
 #include <vector>
 
 #include "srf_cartographer/nodes/cartographer_node.hpp"
+#include "srf_cartographer/pose_graph.hpp"
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
 #include "srf_cartographer/visual_odometry.hpp"
@@ -55,6 +58,55 @@ ScanPoints room_scan(const Pose2& sensor) {
 }
 
 }  // namespace
+
+SRF_TEST(probability_grid_overlay_places_a_turned_layer_without_holes) {
+  srf_cartographer::ProbabilityGrid layer(0.05);
+  std::vector<std::pair<double, double>> wall;
+  for (int n = 0; n < 40; ++n) wall.emplace_back(1.025, -0.975 + 0.05 * n);  // x = 1 m 의 벽 (2 m)
+  for (int seen = 0; seen < 3; ++seen) layer.insert({0.025, 0.025}, wall);
+  srf_cartographer::ProbabilityGrid map(0.05);
+  map.overlay(layer, {2.0, 1.0, std::numbers::pi / 6.0});  // 30° 돌려 (2, 1) 에
+  std::size_t holes = 0;
+  for (int n = 2; n < 38; ++n) {  // 옮긴 벽 위를 따라가며
+    const double ly = -0.975 + 0.05 * n;
+    const double x = 2.0 + std::cos(std::numbers::pi / 6.0) * 1.025 - std::sin(std::numbers::pi / 6.0) * ly;
+    const double y = 1.0 + std::sin(std::numbers::pi / 6.0) * 1.025 + std::cos(std::numbers::pi / 6.0) * ly;
+    holes += map.probability_at(x, y) < 0.65;
+  }
+  CHECK_EQ(0U, holes);
+  CHECK(map.probability_at(2.0 + 0.4, 1.0 + 0.2) < 0.4);  // 센서와 벽 사이는 빈 칸으로 옮겨졌다
+}
+
+SRF_TEST(pose_graph_closes_a_drifted_square_loop) {
+  // 2 m 사각형을 40 걸음으로 돈다. 걸음마다 방향이 1° 씩 더 돈다고 잰 (odom 이 밀린) 이음 + 끝 → 처음 (같은 자리) loop 하나
+  std::vector<srf_cartographer::Pose2> truth;
+  for (int side = 0; side < 4; ++side)
+    for (int step = 0; step < 10; ++step) {
+      const double yaw = side * std::numbers::pi / 2.0;
+      const double along = 0.2 * step;
+      const double corners[4][2] = {{0, 0}, {2, 0}, {2, 2}, {0, 2}};
+      truth.push_back({corners[side][0] + along * std::cos(yaw), corners[side][1] + along * std::sin(yaw), srf_cartographer::wrap_angle(yaw)});
+    }
+  truth.push_back({0.0, 0.0, 0.0});  // 한 바퀴 돌아 처음 자리
+  std::vector<srf_cartographer::PoseGraphEdge> edges;
+  std::vector<srf_cartographer::Pose2> poses{truth[0]};
+  for (std::size_t i = 1; i < truth.size(); ++i) {
+    auto measured = srf_cartographer::compose(srf_cartographer::inverse(truth[i - 1]), truth[i]);
+    measured[2] += std::numbers::pi / 180.0;  // 밀림
+    edges.push_back({i - 1, i, measured});
+    poses.push_back(srf_cartographer::compose(poses.back(), measured));
+  }
+  const auto apart = [](const srf_cartographer::Pose2& a, const srf_cartographer::Pose2& b) { return std::hypot(a[0] - b[0], a[1] - b[1]); };
+  CHECK(apart(poses.back(), truth.back()) > 0.5);  // 닫기 전: 끝이 크게 어긋났다
+  edges.push_back({truth.size() - 1, 0, srf_cartographer::Pose2{0.0, 0.0, 0.0}});
+  srf_cartographer::optimize_pose_graph(poses, edges);
+  CHECK(apart(poses.back(), truth.back()) < 0.03);
+  CHECK(std::abs(srf_cartographer::wrap_angle(poses.back()[2])) < 0.02);
+  double worst = 0.0;
+  for (std::size_t i = 0; i < truth.size(); ++i) worst = std::max(worst, apart(poses[i], truth[i]));
+  CHECK(worst < 0.25);  // 41° 밀림을 고르게 나눴다
+  CHECK(std::abs(srf_cartographer::edge_error(poses, edges.back())[0]) < 0.03);
+}
 
 SRF_TEST(probability_grid_marks_walls_and_clears_free_space) {
   auto grid = room_grid();
@@ -119,6 +171,17 @@ SRF_TEST(project_raises_the_floor_with_distance) {
   odom_from_camera.translation = {0.0, 0.0, 0.3};
   CHECK_EQ(3U, srf_cartographer::project(cloud, odom_from_camera, 0.05, 0.5, 0.05).size());
   CHECK_EQ(2U, srf_cartographer::project(cloud, odom_from_camera, 0.05, 0.5, 0.05, 0.05).size());
+}
+
+SRF_TEST(project_drops_points_beyond_the_max_range) {
+  const auto cloud = srf_engine::make_cloud({{1.0F, 0.0F, 0.0F}, {8.0F, 0.0F, 0.0F}, {9.0F, 0.0F, -0.29F}}, {}, "camera", 0.0);  // 벽 · 먼 잡음 · 먼 "바닥"
+  srf_engine::msgs::Transform odom_from_camera;
+  odom_from_camera.translation = {0.0, 0.0, 0.3};
+  srf_cartographer::ScanPoints floor;
+  srf_cartographer::SurfacePoints surface;
+  CHECK_EQ(1U, srf_cartographer::project(cloud, odom_from_camera, 0.05, 0.5, 0.05, 0.0, &floor, 0.0, {}, &surface, 3.0).size());
+  CHECK(floor.empty());
+  CHECK_EQ(1U, surface.points.size());
 }
 
 SRF_TEST(probability_grid_cloud_rays_free_the_floor_and_erase_their_own_noise) {
@@ -320,4 +383,88 @@ SRF_TEST(project_hands_back_the_3d_points_it_kept) {
   CHECK_EQ(2U, surface.points.size());
   CHECK_EQ(2U, surface.colors.size());
   if (surface.colors.size() == 2) CHECK_EQ(4, static_cast<int>(surface.colors[1][0]));
+}
+
+// 지도 load 직후 넓게 맞추기가 실패해도 (카메라가 바닥만 봤다 등) 서 있는 채로 다시 맞춘다 — 전에는 움직이기 전까지 영영 안 맞췄다 (실기 2026-12-18)
+SRF_TEST(localization_retries_the_wide_match_while_standing_still) {
+  namespace rcl = srf_engine::msgs::rcl_interfaces;
+  srf_engine::Context context;
+  srf_cartographer::CartographerNode cartographer(context, "cartographer");
+  srf_engine::Node client(context, "cartographer_client");
+  srf_tf::TransformBroadcaster broadcaster(client);
+  srf_engine::msgs::OccupancyGrid map;  // 4 m 방: 벽 칸 100, 안 0
+  map.header.frame_id = "map";
+  map.info.resolution = 0.05;
+  map.info.width = map.info.height = 81;
+  map.info.origin.position = {-2.025, -2.025, 0.0};
+  map.info.origin.orientation.w = 1.0;
+  map.data.assign(81 * 81, 0);
+  for (int i = 0; i < 81; ++i) map.data[i] = map.data[80 * 81 + i] = map.data[i * 81] = map.data[i * 81 + 80] = 100;
+  for (int i = 0; i < 20; ++i) client.publish("map", map), std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  rcl::SetParametersRequest request;
+  rcl::Parameter p;
+  p.name = "mode";
+  p.value.type = static_cast<std::uint8_t>(rcl::ParameterType::String);
+  p.value.string_value = "localization";
+  request.parameters.push_back(p);
+  (void)client.call_service<rcl::SetParametersRequest, rcl::SetParametersResponse>("cartographer/set_parameters", request);
+  const auto send = [&](bool wall) {  // 로봇은 map (0.2, 0.1) 에 서 있다 (odom 은 원점 — 지도 원점과 0.22 m 어긋남)
+    srf_engine::msgs::TransformStamped odom;
+    odom.header = srf_engine::msgs::Header{client.now(), "odom"};
+    odom.child_frame_id = "base_footprint";
+    odom.transform.rotation.w = 1.0;
+    broadcaster.send_transform(odom);
+    srf_engine::msgs::LaserScan scan;
+    scan.header = srf_engine::msgs::Header{client.now(), "base_footprint"};
+    scan.angle_min = -3.14159265;
+    scan.angle_increment = 2.0 * 3.14159265 / 360.0;
+    scan.range_min = 0.1, scan.range_max = 10.0;
+    for (int n = 0; n < 360; ++n) {
+      const double a = scan.angle_min + n * scan.angle_increment, c = std::cos(a), s = std::sin(a);
+      const double tx = c > 1e-9 ? (2.0 - 0.2) / c : c < -1e-9 ? (-2.0 - 0.2) / c : 1e9, ty = s > 1e-9 ? (2.0 - 0.1) / s : s < -1e-9 ? (-2.0 - 0.1) / s : 1e9;
+      scan.ranges.push_back(static_cast<float>(wall ? std::min(tx, ty) : 0.5));  // 0.5 m 원: 지도 어디에도 안 맞는다
+    }
+    client.publish("scan", scan);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  };
+  for (int i = 0; i < 4; ++i) send(false);  // 넓게 맞추기 실패
+  CHECK_NEAR(0.0, cartographer.map_to_odom()[0], 1e-6);
+  for (int i = 0; i < 60 && std::abs(cartographer.map_to_odom()[0] - 0.2) > 0.03; ++i) send(true);  // 서 있는 채로 벽이 보인다 (3 s)
+  CHECK_NEAR(0.2, cartographer.map_to_odom()[0], 0.03);
+  CHECK_NEAR(0.1, cartographer.map_to_odom()[1], 0.03);
+}
+
+// SLAM 이 바퀴 미끄러짐을 고친 값 (map → odom) 은 위치 잡기로 바꿔도 남는다 — 버리면 로봇이 그만큼 튀어, 마지막 위치 근처만 찾는 첫 매칭이 못 붙는다
+SRF_TEST(switching_to_localization_keeps_the_correction) {
+  namespace rcl = srf_engine::msgs::rcl_interfaces;
+  srf_engine::Context context;
+  srf_cartographer::CartographerNode cartographer(context, "cartographer");
+  srf_engine::Node client(context, "cartographer_client");
+  srf_tf::TransformBroadcaster broadcaster(client);
+  srf_engine::msgs::PoseWithCovarianceStamped initial;
+  initial.header.frame_id = "map";
+  initial.pose.pose.position = {0.4, 0.3, 0.0};
+  initial.pose.pose.orientation.w = 1.0;
+  for (int i = 0; i < 100 && std::abs(cartographer.map_to_odom()[0] - 0.4) > 1e-6; ++i) {
+    srf_engine::msgs::TransformStamped odom;
+    odom.header = srf_engine::msgs::Header{client.now(), "odom"};
+    odom.child_frame_id = "base_footprint";
+    odom.transform.rotation.w = 1.0;
+    broadcaster.send_transform(odom);
+    client.publish("initialpose", initial);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // 남은 initialpose 가 다 처리되게
+  CHECK_NEAR(0.4, cartographer.map_to_odom()[0], 1e-6);
+  for (const char* mode : {"idle", "localization"}) {
+    rcl::SetParametersRequest request;
+    rcl::Parameter p;
+    p.name = "mode";
+    p.value.type = static_cast<std::uint8_t>(rcl::ParameterType::String);
+    p.value.string_value = mode;
+    request.parameters.push_back(p);
+    (void)client.call_service<rcl::SetParametersRequest, rcl::SetParametersResponse>("cartographer/set_parameters", request);
+  }
+  CHECK_NEAR(0.4, cartographer.map_to_odom()[0], 1e-6);
+  CHECK_NEAR(0.3, cartographer.map_to_odom()[1], 1e-6);
 }

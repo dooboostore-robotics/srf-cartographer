@@ -42,6 +42,7 @@ option(SRF_CARTOGRAPHER_BUILD_TESTS "Build srf_cartographer tests" ${_srf_cartog
 # 2D SLAM in the style of cartographer_ros: scan matching against a probability grid, map -> odom TF, mapping / localization modes.
 add_library(srf_cartographer STATIC
   src/nodes/cartographer_node.cpp
+  src/pose_graph.cpp
   src/probability_grid.cpp
   src/scan_matcher.cpp
   src/visual_odometry.cpp

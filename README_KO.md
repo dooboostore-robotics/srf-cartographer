@@ -120,7 +120,7 @@ flowchart TD
 |---|---|
 | `mapping` 이나 `localization` 모드로 바꿀 때(시작 pose 를 모름) | 평소 창 × 5 |
 | covariance 가 0 인 `initialpose` 를 받았을 때(화면에서 대충 클릭) | 평소 창 × 5 |
-| covariance 가 있는 `initialpose` | 위치: `max(linear_search_window, 3·σxy)`<br/>각도: `max(angular_search_window, 3·σyaw)` |
+| covariance 가 있는 `initialpose` | 위치: `max(linear_search_window, min(3·σxy, 1.0 m))`<br/>각도: `max(angular_search_window, min(3·σyaw, 0.6 rad))` |
 
 `σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. 즉 covariance 가 작아도 탐색 범위가 평소 창보다 좁아지지는 않는다. 예를 들어 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 가 σ 10 cm, 5° 로 저장된 pose 를 알려 주면, 위치는 `max(0.1, 0.3) = ±0.3 m`, 각도는 `max(6°, 15°) = ±15°` 를 탐색한다.
 
@@ -150,6 +150,19 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 - scan 이 1 s 동안 안 오면(lidar 가 없는 로봇) 클라우드만으로 매칭한다. 카메라는 보는 것이 적어, 보이는 면을 가로지르는 방향만 잡힌다.
 - **지도를 만들 때와 위치를 잡을 때 입력이 같아야 한다.** lidar 만으로 만든 지도에서는 클라우드 점이 빈 셀에 떨어져 점수를 깎는다. 그런 지도에서는 `points_topic` 을 `""` 로 둔다.
 
+### 9. 영상 주행거리계와 랜드마크 (`visual_topic`, 선택)
+
+- 초당 10 장쯤만 본다. 기준 장 (키프레임) 과 특징점을 맞춰 움직임을 구하고, odom 예측과 0.3 m · 20° 넘게 다르면 버린다. 카메라가 base 에 대해 움직인 장 (팔) 은 쓰지 않는다.
+- 새로 본 곳의 기준 장은 랜드마크로 남긴다 (최대 400 장, 오래된 것부터 버림). 다시 보면 그 장에 맞춰 쌓인 오차를 되돌린다.
+- `load_state` 로 불러온 랜드마크는 `mapping` 중에 영상이 들어오면 비운다.
+
+### 10. 3D 지도 (`map_surface_topic`, 선택)
+
+- `mapping` 중, 매칭에 섞인 클라우드를 지도에 넣을 때 (`motion_filter` 만큼 움직였을 때) 그 3D 점을 `map` 좌표에 쌓는다. 높이 구간과 무관하게 `points_min_range` · 제외 영역만 거른다. `map_surface_save_resolution` 칸마다 한 점 (마지막 것), 색이 없으면 회색.
+- 낼 때는 `map_surface_resolution` 칸으로 줄인다. `points_min_height` ~ `points_max_height` 높이의 점은 2D 격자가 벽 (확률 > 0.65) 인 칸 것만 낸다 (`surface.ply` 도 같다).
+- 쌓은 점은 나중의 자세 보정으로 옮기지 않고, 치운 물건도 지우지 않는다. `mode` 를 바꾸면 모두 버리고 빈 구름을 낸다.
+- 저장은 `write_state`, 불러오기 · 표시는 [srf-map](https://github.com/dooboostore-robotics/srf-map#readme) 의 map_server (`map_surface_loaded`).
+
 ## 인터페이스
 
 ### Topic
@@ -159,11 +172,14 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | 입력 | `scan_topic` 값(기본 `scan`) | `sensor_msgs/LaserScan` | `QOS_DEFAULT` | Lidar |
 | 입력 | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | localization 용 지도 |
 | 입력 | `points_topic` 값(기본 `points`) | `sensor_msgs/PointCloud2` | `QOS_SENSOR_DATA` | 뎁스 카메라가 지금 본 점. 센서 좌표이고 로봇 자기 몸은 뺀 것([srf-point-cloud-reconstruction](https://github.com/dooboostore-robotics/srf-point-cloud-reconstruction)이 발행). 없어도 된다 |
+| 입력 | `visual_topic` 값 | `sensor_msgs/PointCloud2` | `QOS_SENSOR_DATA` | 색 점 구름 (시각 주행거리계). `""` 이면 구독 안 함 |
+| 입력 | `robot_description` | `std_msgs/String` | `QOS_LATCHED` | URDF (자기 몸 거르기). `points_topic` 이나 `visual_topic` 이 있을 때 |
 | 입력 | `initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | `QOS_DEFAULT` | 수동/자동 초기 pose |
 | 입력 | `tf`, `tf_static` | `tf2_msgs/TFMessage` | `QOS_TF` / `QOS_TF_STATIC` | `odom → sensor`, `odom → tracking_frame` |
 | 출력 | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
 | 출력 | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | mapping 모드에서만 |
 | 출력 | `slam_status` | `std_msgs/String` | `QOS_LATCHED` | 현재 모드 |
+| 출력 | `map_surface_topic` 값 | `sensor_msgs/PointCloud2` (xyz rgb, `map_frame`) | `QOS_LATCHED` | 3D 지도. 바뀌었을 때만, 2 s 이상 간격. `""` 이면 없음 |
 
 ### Parameter
 
@@ -175,13 +191,18 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `scan_topic` | string | `"scan"` | | 생성할 때만 읽음 (읽기 전용). `""` 이면 lidar 없음. `scan_topic` 과 `points_topic` 을 둘 다 비울 수는 없다(생성자가 예외를 던진다) |
 | `points_topic` | string | `"points"` | | 생성할 때만 읽음 (읽기 전용). `""` 이면 lidar 만 쓴다 |
 | `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | 쓰는 클라우드 점의 높이 구간(m, `odom` z). 아래는 바닥, 위는 로봇이 밑으로 지나가는 것 |
-| `body_clear_radius` | double | `0.0` | | 지도를 만들 때 로봇 둘레 이 반경(m)을 빈 칸으로(0 = 안 함). 발밑을 못 보는 센서(카메라)만 쓰는 로봇: 안 그러면 지나온 길이 모름으로 남는다 |
-| `visual_topic` | string | `""` | ✓ | 시각 주행거리계: 색 점 구름 (x y z rgb, 센서가 낸 그대로). 두 장에서 같은 곳 (특징점) 을 찾아 그 사이 움직임을 구하고, odom 과 다른 만큼 map → odom 을 바로 고친다 — odom 이 틀려도 돌 때 자세가 안 틀어진다. 비우면 끈다 (계산도 안 한다) |
+| `body_clear_radius` | double | `0.0` | 0 ≤ x < 2 | 지도를 만들 때 로봇 둘레 이 반경(m)을 빈 칸으로(0 = 안 함). 발밑을 못 보는 센서(카메라)만 쓰는 로봇: 안 그러면 지나온 길이 모름으로 남는다 |
+| `visual_topic` | string | `""` | | 읽기 전용. 시각 주행거리계: 색 점 구름 (x y z rgb, 센서가 낸 그대로). 두 장에서 같은 곳 (특징점) 을 찾아 그 사이 움직임을 구하고, odom 과 다른 만큼 map → odom 을 바로 고친다 — odom 이 틀려도 돌 때 자세가 안 틀어진다. 비우면 끈다 (계산도 안 한다) |
 | `wall_yaw_lock` | bool | `false` | | 벽 방향으로 방향을 잡는다: 지도의 벽 방향(90° 마다 같다)에서 지금 보이는 벽 방향을 뺀 것. 돌아도 오차가 안 쌓인다 — 직각 벽이 있는 실내 · 시야가 좁은 센서용. 예상 방향과 8° 넘게 다르면 안 쓴다 |
-| `points_self_filter_padding` | double | `0.0` | | 자기 몸에 찍힌 클라우드 점을 버린다: URDF 링크마다 충돌 모양 (`robot_description`) 을 이만큼 (m) 부풀려 그 시각의 TF 로 놓는다 — 팔 · 그리퍼 포함. `0` = 끈다. `package_path` (읽기 전용) 는 `package://` 메시를 찾는 폴더 |
+| `points_self_filter_padding` | double | `0.0` | 0 ≤ x < 0.5 | 자기 몸에 찍힌 클라우드 점을 버린다: URDF 링크마다 충돌 모양 (`robot_description`) 을 이만큼 (m) 부풀려 그 시각의 TF 로 놓는다 — 팔 · 그리퍼 포함. `0` = 끈다. `package_path` (읽기 전용) 는 `package://` 메시를 찾는 폴더 |
 | `points_exclude_boxes` | string | `""` | | 클라우드에서 뺄 영역 (자기 몸 · 사용자가 정한 곳): TF 프레임에 붙은 상자라 팔 · 그리퍼 링크에 달면 같이 따라간다. 꼴 `프레임:가운데x,y,z,크기x,y,z;프레임:…` (그 프레임 좌표, m), 예) `end_effector_link:0,0,0,0.16,0.16,0.08;base_link:0,0,0.1,0.4,0.35,0.3`. 시각 주행거리계도 그 안에서는 특징점을 안 뽑는다 |
-| `points_min_range` | double | `0.0` | | 센서에서 이보다 가까운 클라우드 점은 버린다 (자기 팔 · 그리퍼, 깊이 카메라 최소 거리 안쪽의 노이즈). `points_topic` 에 자기 몸을 뺀 구름이 아니라 센서가 낸 구름을 그대로 줄 때 쓴다 |
-| `points_floor_slope` | double | `0.0` | | 센서에서 1 m 멀어질 때마다 아래 높이를 이만큼 올린다(센서 기울기 오차의 tan). 살짝 기운 카메라는 먼 바닥이 떠 보여 벽으로 찍힌다 |
+| `points_min_range` | double | `0.0` | ≥ 0 | 센서에서 이보다 가까운 클라우드 점은 버린다 (자기 팔 · 그리퍼, 깊이 카메라 최소 거리 안쪽의 노이즈). `points_topic` 에 자기 몸을 뺀 구름이 아니라 센서가 낸 구름을 그대로 줄 때 쓴다 |
+| `points_max_range` | double | `0.0` | ≥ 0 | 센서에서 이보다 먼 클라우드 점은 버린다 (0 = 상한 없음). 깊이 카메라의 먼 잡음 (유리 · 반사 바닥) 은 벽 너머까지 빈칸 줄무늬를 긋는다 |
+| `points_floor_slope` | double | `0.0` | 0 ≤ x < 1 | 센서에서 1 m 멀어질 때마다 아래 높이를 이만큼 올린다(센서 기울기 오차의 tan). 살짝 기운 카메라는 먼 바닥이 떠 보여 벽으로 찍힌다 |
+| `package_path` | string | `""` | | 읽기 전용. `package://` 충돌 메시를 찾는 폴더 |
+| `map_surface_topic` | string | `""` | | 읽기 전용. 3D 지도 점 구름을 내는 토픽 (보통 `map_surface`). `""` = 3D 를 쌓지 않는다 |
+| `map_surface_resolution` | double | `0.02` | > 0 | `map_surface_topic` 으로 낼 때의 칸 (m, 실시간 화면 · costmap) |
+| `map_surface_save_resolution` | double | `0.005` | > 0 | 3D 점을 쌓는 칸 (m). `write_state` 때 `surface.ply` 도 이 밀도 |
 | `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
 | `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기. 바꾸면 타이머를 다시 만든다 |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기. 바꾸면 타이머를 다시 만든다 |
@@ -192,6 +213,11 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `min_score` | double | `0.55` | 0~1 | 이보다 낮은 매칭은 버림 |
 | `motion_filter_max_distance` | double | `0.05` | > 0 | 지도에 삽입하기 전 최소 이동 거리(m) |
 | `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | 지도에 삽입하기 전 최소 회전(rad) |
+| `loop_closure` | bool | `true` | | `mapping` 에서 지도에 넣을 때마다 keyframe 으로 남기고 loop 를 닫는다: `loop_min_travel` 넘게 떠났던 keyframe 의 `loop_search_radius` 안으로 돌아오면 최근 점을 그 둘레 옛 묶음들을 겹친 지도에 맞춰 보고 (±0.6 m, ±20°), `loop_min_score` 를 넘으면 2D 자세 그래프 (keyframe + 묶음) 를 풀어 묶음들을 새 자세로 다시 겹치고 3D 점을 그 keyframe 과 함께 옮긴다 (따로 도는 스레드) |
+| `submap_length` | double | `1.0` | ≥ 0 | 묶음 (submap) 하나의 길이 (m). keyframe 을 시간 순으로 묶어 묶음마다 자기 격자를 두고, 지도는 묶음들을 그 자세로 겹친 것 (층). loop 를 닫으면 묶음 통째로 옮긴다. 0 = keyframe 마다 마디 (RTAB-Map 식). 시뮬 비교: 1 m 가 가장 고르다 (0: 느리고 39 cm 실패 한 번 · 2 m: 작은 방에서 loop 를 늦게 닫는다) |
+| `loop_min_score` | double | `0.65` | (0, 1) | loop 매칭이 넘어야 하는 점수. 풀고 나서도 어긋난 loop (0.15 m 또는 5° 넘게) 는 버린다 |
+| `loop_search_radius` | double | `1.0` | > 0 | 옛 keyframe 에 이만큼 (m, 지금 추정 자세로) 가까워야 loop 를 찾아본다 |
+| `loop_min_travel` | double | `3.0` | > 0 | keyframe 을 떠나 이만큼 (m) 지나야 loop 후보가 된다 |
 | `num_matching_points` | int | `60` | > 0 | 매칭에 쓰는 점 개수(대략) |
 | `match_every` | int | `1` | ≥ 1 | N 번째 scan 마다 처리 |
 | `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 이면 바로 적용 |
@@ -201,7 +227,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 
 | 이름 | 요청 → 응답 | 하는 일 |
 |------|-------------|---------|
-| `<node>/write_state` | `String` (파일 경로) → `Bool` | 영상 랜드마크 (`visual_topic` 이 쌓은 기준 장과 그 map 자세) 를 파일로. map_catalog 가 지도를 저장할 때 `<지도 폴더>/slam_state.bin` 으로 부른다 (ROS 2 cartographer 의 `write_state` 자리) |
+| `<node>/write_state` | `String` (파일 경로) → `Bool` | 쌓은 3D 점이 있으면 같은 폴더의 `surface.ply` 로 `map_surface_save_resolution` 밀도 그대로 쓴다. 그리고 영상 랜드마크 (`visual_topic` 이 쌓은 기준 장과 그 map 자세) 를 그 파일로 쓴다. 어느 쓰기든 실패하면 `false`. map_catalog 가 지도를 저장할 때 `<지도 폴더>/slam_state.bin` 으로 부른다 (map_saver 가 먼저 쓴 `surface.ply` 를 덮는다) |
 | `<node>/load_state` | `String` (파일 경로) → `Bool` | 그 파일을 읽어 지도에 고정된 랜드마크로 둔다 — localization 중 그 곁을 지나면 (1 초에 한 번, 가까운 세 장) map 자세를 그 장에 맞춘다. 지도를 불러온 직후 벽이 안 보여도 자리가 잡힌다. 파일이 없으면 랜드마크 없이 간다 |
 
 ### 카메라만 쓸 때 (시뮬에서 잰 값)
@@ -241,7 +267,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 ## 주의 사항과 한계
 
 - `mode` 를 `mapping` 으로 바꾸면 현재 지도를 버리고 **시작점(현재 odom origin) 기준의 새 지도**를 시작한다.
-- `localization` 으로 바꾸면 `map_to_odom` 을 0 으로 두고 "지도 origin = 현재 odom origin" 이라고 가정한 채 넓게 탐색한다. 로봇이 다른 곳에 있으면 `initialpose` 를 준다([map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 는 저장된 pose 를 자동으로 알려 준다).
+- `localization` 으로 바꾸면 현재 `map → odom` 을 그대로 두고 (막 켰으면 0 = "지도 origin = 현재 odom origin") 넓게 탐색한다. 로봇이 다른 곳에 있으면 `initialpose` 를 준다([map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 는 저장된 pose 를 자동으로 알려 준다).
 - scan, 몸체, odom 사이의 TF 가 없으면 아무것도 하지 않는다.
 - `tf_smoothing` 은 값이 **작을수록** 더 천천히 따라간다(0.1 = 매번 10%). 하지만 0 은 "smoothing 없음(바로 적용)" 이라서 0 근처에서 동작이 불연속이다.
 - origin 이 회전된 지도는 맞지 않는다.
@@ -250,7 +276,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 
 - [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) — 지도 이름 관리, 모드 전환, pose 저장/복원
 - [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_saver.md)
-- [ekf](ekf.md) · [diff_drive_odometry](diff_drive_odometry.md) — `odom → base_footprint`
+- [ekf](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/ekf.md) · [diff_drive_odometry](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/diff_drive_odometry.md) — `odom → base_footprint`
 - [frontier_explorer](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/frontier_explorer.md) — mapping 중 자동 탐사
 
 ## 소스 위치

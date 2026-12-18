@@ -49,7 +49,7 @@ bool CloudBox::holds(double x, double y, double z) const {
 
 ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& parent_from_cloud,
                    double min_z, double max_z, double cell, double floor_slope, ScanPoints* floor_seen, double min_range, const PointFilter& exclude,
-                   SurfacePoints* surface) {
+                   SurfacePoints* surface, double max_range) {
   std::vector<std::array<float, 3>> points;
   std::vector<std::array<std::uint8_t, 3>> colors;
   ScanPoints out;
@@ -60,6 +60,7 @@ ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine:
     const auto& p = points[n];
     if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
     if (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < min_range * min_range) continue;
+    if (max_range > 0.0 && p[0] * p[0] + p[1] * p[1] + p[2] * p[2] > max_range * max_range) continue;
     if (exclude && exclude(p[0], p[1], p[2])) continue;
     const auto q = srf_engine::math::apply(parent_from_cloud, srf_engine::msgs::Vector3{p[0], p[1], p[2]});
     if (surface) {

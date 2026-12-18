@@ -120,7 +120,7 @@ In the following cases, **the very next match** searches wider than usual.
 |---|---|
 | On switching to `mapping` or `localization` mode (start pose unknown) | normal window × 5 |
 | `initialpose` received with zero covariance (rough click on screen) | normal window × 5 |
-| `initialpose` with covariance | position: `max(linear_search_window, 3·σxy)`<br/>angle: `max(angular_search_window, 3·σyaw)` |
+| `initialpose` with covariance | position: `max(linear_search_window, min(3·σxy, 1.0 m))`<br/>angle: `max(angular_search_window, min(3·σyaw, 0.6 rad))` |
 
 `σxy = √max(cov[0], cov[7])`, `σyaw = √cov[35]`. In other words, a small covariance never narrows the search below the normal window. For example, if [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) announces a saved pose with σ 10 cm and 5°, it searches `max(0.1, 0.3) = ±0.3 m` in position and `max(6°, 15°) = ±15°` in angle.
 
@@ -150,6 +150,19 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 - With no scan for 1 s (a robot without a lidar), the cloud alone is matched. A camera sees little, so only the directions across the visible surfaces are held.
 - **Build the map and localize with the same inputs.** On a map made from the lidar alone, cloud points fall on free cells and lower the score; set `points_topic` to `""` there.
 
+### 9. Visual odometry and landmarks (`visual_topic`, optional)
+
+- About 10 frames per second are used. Motion comes from feature matches against a keyframe; a result more than 0.3 m or 20° from the odometry prediction is discarded. Frames where the camera moved relative to the base (an arm) are not used.
+- Keyframes of newly seen places are kept as landmarks (at most 400, oldest dropped first). Seeing one again snaps to it, undoing accumulated error.
+- Landmarks loaded by `load_state` are cleared once a frame arrives in `mapping`.
+
+### 10. 3D surface map (`map_surface_topic`, optional)
+
+- In `mapping`, when a cloud used in a match is inserted into the map (after moving by `motion_filter`), its 3D points are accumulated in `map` coordinates: any height, filtered only by `points_min_range` and the exclude regions. One point (the latest) per `map_surface_save_resolution` cell; gray if the cloud has no color.
+- Publishing thins them to `map_surface_resolution`. Points between `points_min_height` and `points_max_height` are output only where the 2D grid says wall (probability > 0.65); this applies to `surface.ply` too.
+- Accumulated points are not moved by later pose corrections, and removed objects stay. Changing `mode` discards them and publishes an empty cloud.
+- Saving is `write_state`; loading is done by map_server of [srf-map](https://github.com/dooboostore-robotics/srf-map#readme) (`map_surface_loaded`).
+
 ## Interface
 
 ### Topics
@@ -159,11 +172,14 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | In | value of `scan_topic` (default `scan`) | `sensor_msgs/LaserScan` | `QOS_DEFAULT` | Lidar |
 | In | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | Map for localization |
 | In | value of `points_topic` (default `points`) | `sensor_msgs/PointCloud2` | `QOS_SENSOR_DATA` | What a depth camera sees now, in the sensor frame with the robot's own body removed (published by [srf-point-cloud-reconstruction](https://github.com/dooboostore-robotics/srf-point-cloud-reconstruction)). Optional |
+| In | value of `visual_topic` | `sensor_msgs/PointCloud2` | `QOS_SENSOR_DATA` | Colored cloud for visual odometry. Not subscribed if `""` |
+| In | `robot_description` | `std_msgs/String` | `QOS_LATCHED` | URDF for the body self-filter; when `points_topic` or `visual_topic` is set |
 | In | `initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | `QOS_DEFAULT` | Manual/automatic initial pose |
 | In | `tf`, `tf_static` | `tf2_msgs/TFMessage` | `QOS_TF` / `QOS_TF_STATIC` | `odom → sensor`, `odom → tracking_frame` |
 | Out | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
 | Out | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | Mapping mode only |
 | Out | `slam_status` | `std_msgs/String` | `QOS_LATCHED` | Current mode |
+| Out | value of `map_surface_topic` | `sensor_msgs/PointCloud2` (xyz rgb, `map_frame`) | `QOS_LATCHED` | 3D map; only when changed, at least 2 s apart. None if `""` |
 
 ### Parameters
 
@@ -175,13 +191,18 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `scan_topic` | string | `"scan"` | | Read at construction only (read-only). `""` = no lidar; `scan_topic` and `points_topic` cannot both be empty (the constructor throws) |
 | `points_topic` | string | `"points"` | | Read at construction only (read-only). `""` = lidar only |
 | `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | Height band (m, `odom` z) of the cloud points that are used; below is the floor, above is what the robot drives under |
-| `body_clear_radius` | double | `0.0` | | While mapping, mark the cells within this radius (m) of the robot as free (0 = off). For robots whose only sensor cannot see under itself (a camera): the path it drove stays unknown otherwise |
-| `visual_topic` | string | `""` | ✓ | Visual odometry: a colored point cloud (x y z rgb, as the sensor publishes it). Features seen in two clouds give the motion between them, and where it differs from odom, map → odom is corrected at once — turning no longer twists the pose when odom is off. Empty = off (nothing is computed) |
+| `body_clear_radius` | double | `0.0` | 0 ≤ x < 2 | While mapping, mark the cells within this radius (m) of the robot as free (0 = off). For robots whose only sensor cannot see under itself (a camera): the path it drove stays unknown otherwise |
+| `visual_topic` | string | `""` | | Read-only. Visual odometry: a colored point cloud (x y z rgb, as the sensor publishes it). Features seen in two clouds give the motion between them, and where it differs from odom, map → odom is corrected at once — turning no longer twists the pose when odom is off. Empty = off (nothing is computed) |
 | `wall_yaw_lock` | bool | `false` | | Take the heading from the direction of the walls: the map's wall direction (mod 90°) minus the direction of the walls in view. No error accumulates over turns, for rooms with right-angled walls and a narrow sensor. Ignored when it differs from the expected heading by more than 8° |
-| `points_self_filter_padding` | double | `0.0` | | Drop cloud points on the robot's own body: each URDF link's collision shape (from `robot_description`), inflated by this much (m), placed by TF at the cloud's stamp — arm and gripper included. `0` = off. `package_path` (read-only) is where `package://` meshes are found |
+| `points_self_filter_padding` | double | `0.0` | 0 ≤ x < 0.5 | Drop cloud points on the robot's own body: each URDF link's collision shape (from `robot_description`), inflated by this much (m), placed by TF at the cloud's stamp — arm and gripper included. `0` = off. `package_path` (read-only) is where `package://` meshes are found |
 | `points_exclude_boxes` | string | `""` | | Regions to drop from the cloud (the robot's own body, or any area you choose): boxes attached to TF frames, so a box on an arm or gripper link follows it. Format `frame:cx,cy,cz,sx,sy,sz;frame:…` (center and size in that frame, m), e.g. `end_effector_link:0,0,0,0.16,0.16,0.08;base_link:0,0,0.1,0.4,0.35,0.3`. Also keeps visual odometry from tracking the robot's own parts |
-| `points_min_range` | double | `0.0` | | Cloud points nearer the sensor than this are dropped (the robot's own arm or gripper, noise inside a depth camera's minimum range). Set it when `points_topic` is the sensor's own cloud instead of a self-filtered one |
-| `points_floor_slope` | double | `0.0` | | Raise the lower bound by this much per metre from the sensor (tan of the sensor's tilt error): a slightly tilted camera sees the far floor lifted, which would be drawn as walls |
+| `points_min_range` | double | `0.0` | ≥ 0 | Cloud points nearer the sensor than this are dropped (the robot's own arm or gripper, noise inside a depth camera's minimum range). Set it when `points_topic` is the sensor's own cloud instead of a self-filtered one |
+| `points_max_range` | double | `0.0` | ≥ 0 | Cloud points farther from the sensor than this are dropped (0 = no limit). A depth camera's far noise (glass, shiny floor) otherwise draws free-space streaks past the walls |
+| `points_floor_slope` | double | `0.0` | 0 ≤ x < 1 | Raise the lower bound by this much per metre from the sensor (tan of the sensor's tilt error): a slightly tilted camera sees the far floor lifted, which would be drawn as walls |
+| `package_path` | string | `""` | | Read-only. Folder where `package://` collision meshes are found |
+| `map_surface_topic` | string | `""` | | Read-only. Topic the 3D map cloud is published on (usually `map_surface`). `""` = no 3D is accumulated |
+| `map_surface_resolution` | double | `0.02` | > 0 | Cell size (m) of what is published on `map_surface_topic` (live view · costmap) |
+| `map_surface_save_resolution` | double | `0.005` | > 0 | Cell size (m) the 3D points are accumulated at; also the density of `surface.ply` written on `write_state` |
 | `resolution` | double | `0.05` | > 0 | Cell size of a new map (m); a change applies from the next new map (mapping mode, reset, map load) |
 | `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period. Changing it rebuilds the timer |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period. Changing it rebuilds the timer |
@@ -192,6 +213,11 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `min_score` | double | `0.55` | 0~1 | Matches below this are discarded |
 | `motion_filter_max_distance` | double | `0.05` | > 0 | Minimum movement before inserting into the map (m) |
 | `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | Minimum rotation before inserting into the map (rad) |
+| `loop_closure` | bool | `true` | | In `mapping`, keep each map insertion as a keyframe and close loops: when the robot comes back within `loop_search_radius` of a keyframe it left more than `loop_min_travel` ago, match recent points against the old submaps around it (±0.6 m, ±20°); if the score reaches `loop_min_score`, solve the 2D pose graph (keyframes + submaps), overlay the submaps again at their new poses and move the 3D points with their keyframes (on its own thread) |
+| `submap_length` | double | `1.0` | ≥ 0 | Length of one submap (m). Keyframes are grouped in time into submaps with their own grid; the map is the submaps overlaid at their poses, and loop closure moves whole submaps. 0 = one node per keyframe (RTAB-Map style). Sim comparison: 1 m was the most even (0: slower, one 39 cm failure; 2 m: closes loops late in a small room). |
+| `loop_min_score` | double | `0.65` | (0, 1) | Score a loop match needs. Loops that still disagree after solving (> 0.15 m or 5°) are dropped |
+| `loop_search_radius` | double | `1.0` | > 0 | How close (m, by the current estimate) to an old keyframe the robot must be to try a loop |
+| `loop_min_travel` | double | `3.0` | > 0 | Distance travelled (m) since a keyframe before it counts as a loop candidate |
 | `num_matching_points` | int | `60` | > 0 | Number of points used for matching (approx.) |
 | `match_every` | int | `1` | ≥ 1 | Process every Nth scan |
 | `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 applies immediately |
@@ -201,7 +227,7 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 
 | Name | Request → response | What it does |
 |------|--------------------|--------------|
-| `<node>/write_state` | `String` (file path) → `Bool` | Writes the visual landmarks (the keyframes `visual_topic` collected, with their map poses) to a file. map_catalog calls it with `<map folder>/slam_state.bin` when it saves a map (the place of `write_state` in ROS 2 cartographer) |
+| `<node>/write_state` | `String` (file path) → `Bool` | If 3D points have been accumulated, writes them as `surface.ply` in the same folder at `map_surface_save_resolution`. Then writes the visual landmarks (keyframes collected from `visual_topic`, with their map poses) to the file. `false` if a write fails. map_catalog calls it with `<map folder>/slam_state.bin` when it saves a map (overwriting the `surface.ply` map_saver wrote just before) |
 | `<node>/load_state` | `String` (file path) → `Bool` | Reads that file as landmarks fixed in the map: in localization, passing near one (once a second, the three nearest) snaps the map pose to it, so the robot is localized right after a map load even with no wall in view. A missing file means no landmarks |
 
 ### Camera-only notes (measured in simulation)
@@ -241,7 +267,7 @@ Status: `mode()`, `scans()` (number of accepted scans), `rejected()`, `localized
 ## Caveats and limitations
 
 - Switching `mode` to `mapping` discards the current map and starts **a new one relative to the start point (the current odom origin)**.
-- On switching to `localization`, it sets `map_to_odom` to zero, assumes "map origin = current odom origin", and searches wide. If the robot is somewhere else, provide an `initialpose` ([map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) announces the saved pose automatically).
+- On switching to `localization`, it keeps the current `map → odom` (zero right after start, i.e. "map origin = current odom origin") and searches wide. If the robot is somewhere else, provide an `initialpose` ([map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) announces the saved pose automatically).
 - Without TF between the scan, body, and odom, it does nothing.
 - With `tf_smoothing`, **smaller** values follow more slowly (0.1 = 10% each time). But 0 means "no smoothing (immediate)", so behavior is discontinuous near 0.
 - Maps with a rotated origin won't match.
@@ -250,7 +276,7 @@ Status: `mode()`, `scans()` (number of accepted scans), `rejected()`, `localized
 
 - [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) — map name management, mode switching, pose save/restore
 - [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_saver.md)
-- [ekf](ekf.md) · [diff_drive_odometry](diff_drive_odometry.md) — `odom → base_footprint`
+- [ekf](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/ekf.md) · [diff_drive_odometry](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/diff_drive_odometry.md) — `odom → base_footprint`
 - [frontier_explorer](https://github.com/dooboostore-robotics/srf-nav/blob/main/docs/frontier_explorer.md) — automatic exploration while mapping
 
 ## Source locations

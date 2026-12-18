@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -49,6 +50,10 @@ class ProbabilityGrid {
   // floor: 바닥이 보인 점 — sensor 에서 거기까지와 그 칸을 빈 곳 쪽으로 (벽이 안 보이는 방 한가운데도 빈 칸이 된다)
   void insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor = std::nullopt,
                      const std::vector<std::pair<double, double>>& floor = {});
+
+  // 다른 격자 (자기 좌표계 — 묶음 지도) 를 pose (x, y, yaw) 로 옮겨 겹친다: 칸마다 log-odds 를 더하고 넣은 칸 (held) 도 옮긴다.
+  //   결과 칸마다 거꾸로 옮겨 layer 의 칸을 읽는다 — 돌려 놓아도 벽에 구멍이 안 난다
+  void overlay(const ProbabilityGrid& layer, const std::array<double, 3>& pose);
 
   // 닿은 칸을 모두 담는 가장 작은 사각형으로 OccupancyGrid를 만든다 (확률 0~100, 닿지 않은 칸 -1).
   [[nodiscard]] srf_engine::msgs::OccupancyGrid to_message(const srf_engine::msgs::Header& header) const;

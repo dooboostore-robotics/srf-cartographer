@@ -83,6 +83,43 @@ void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>
   }
 }
 
+void ProbabilityGrid::overlay(const ProbabilityGrid& layer, const std::array<double, 3>& pose) {
+  if (layer.cells_.empty()) return;
+  const double c = std::cos(pose[2]), s = std::sin(pose[2]), r = layer.resolution_;
+  const auto moved = [&](std::uint64_t key_value) {  // layer 칸 중심 → 이 격자의 칸
+    const auto [i, j] = decode(key_value);
+    const double lx = (i + 0.5) * r, ly = (j + 0.5) * r;
+    return cell(pose[0] + c * lx - s * ly, pose[1] + s * lx + c * ly);
+  };
+  std::unordered_map<std::uint64_t, std::pair<double, bool>> added;  // 이 격자의 칸 → (더할 log-odds, 넣은 칸)
+  // 빈 칸 · 모르는 쪽: 결과 칸마다 거꾸로 옮겨 읽는다 (돌려도 빈 곳에 구멍이 안 난다)
+  int i0 = 1 << 30, j0 = 1 << 30, i1 = -(1 << 30), j1 = -(1 << 30);
+  for (const auto& [key_value, entry] : layer.cells_) {
+    (void)entry;
+    const auto [i, j] = moved(key_value);
+    i0 = std::min(i0, i), j0 = std::min(j0, j), i1 = std::max(i1, i), j1 = std::max(j1, j);
+  }
+  for (int i = i0 - 1; i <= i1 + 1; ++i)
+    for (int j = j0 - 1; j <= j1 + 1; ++j) {
+      const double dx = (i + 0.5) * resolution_ - pose[0], dy = (j + 0.5) * resolution_ - pose[1];
+      const auto [li, lj] = layer.cell(c * dx + s * dy, -s * dx + c * dy);
+      const auto found = layer.cells_.find(key(li, lj));
+      if (found != layer.cells_.end() && found->second.log_odds <= 0.0) added[key(i, j)] = {found->second.log_odds, false};
+    }
+  // 벽 쪽 칸: 칸마다 앞으로 옮겨 찍는다 (한 칸 두께 벽도 끊기지 않는다) — 같은 칸의 빈 값보다 앞선다
+  for (const auto& [key_value, entry] : layer.cells_) {
+    if (entry.log_odds <= 0.0) continue;
+    const auto [i, j] = moved(key_value);
+    auto& slot = added[key(i, j)];
+    if (slot.first <= 0.0 || entry.log_odds > slot.first) slot.first = entry.log_odds;
+    slot.second = slot.second || layer.held_.count(key_value) != 0;
+  }
+  for (const auto& [key_value, value] : added) {
+    add_key(key_value, value.first);
+    if (value.second) held_.insert(key_value);
+  }
+}
+
 srf_engine::msgs::OccupancyGrid ProbabilityGrid::to_message(const srf_engine::msgs::Header& header) const {
   srf_engine::msgs::OccupancyGrid message;
   message.header = header;

@@ -2,6 +2,8 @@
 #include "srf_engine/urdf.hpp"
 #include "srf_engine/cloud_io.hpp"
 
+#include <unordered_set>
+#include <filesystem>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -38,6 +40,20 @@ constexpr double kWallYawSharp = 0.6;  // 벽 방향의 뾰족함이 이보다 �
 constexpr double kWallYawGate = 8.0 * 3.14159265358979323846 / 180.0;  // 예상 방향과 이보다 다르면 안 쓴다
 constexpr double kWallYawRefine = 1.5 * 3.14159265358979323846 / 180.0;  // 벽 방향으로 잡은 뒤 매칭이 돌려 보는 폭
 constexpr double kScanGone = 1.0;  // s: 스캔이 이만큼 안 오면 클라우드만으로 매칭한다
+const std::array<double, 3> kSubmapSigma{0.01, 0.01, 0.2 * 3.14159265358979323846 / 180.0};  // 묶음 ↔ 그 안 keyframe (넣을 때 맞춘 것)
+constexpr double kLoopPeriod = 1.0;
+constexpr double kRelocalizeRetry = 1.0;  // s  // s: loop 찾기는 이 간격으로만
+constexpr double kLoopLinearWindow = 0.6;  // m: loop 를 찾을 때 지금 자세 둘레로 넓게 본다 (쌓인 밀림)
+constexpr double kLoopAngularWindow = 20.0 * 3.14159265358979323846 / 180.0;
+constexpr double kLoopSubmapRadius = 2.5;  // m: 찾은 마디 둘레 이만큼의 옛 keyframe 으로 작은 지도를 만든다
+constexpr double kLoopQueryTravel = 1.0;  // m: 최근 이만큼 지나온 keyframe 의 점을 같이 맞춘다 (좁은 시야)
+constexpr double kLoopRepeatTravel = 1.0;  // m: loop 를 닫은 뒤 이만큼 더 가야 다시 닫는다 (다시 그리기가 무겁다)
+constexpr double kLoopMinSpread = 0.1;  // m: 맞출 점이 이보다 얇은 띠 (한 직선) 면 loop 로 안 쓴다
+constexpr double kLoopDriftBase = 0.1, kLoopDriftPerMeter = 0.05;  // 한 번에 옮길 수 있는 양 = base + 고리 길이 × per meter
+constexpr double kLoopDriftBaseAngle = 2.0 * 3.14159265358979323846 / 180.0, kLoopDriftAnglePerMeter = 1.0 * 3.14159265358979323846 / 180.0;
+constexpr double kLoopGateLinear = 0.15, kLoopGateAngular = 5.0 * 3.14159265358979323846 / 180.0;  // 풀고 나서도 이보다 어긋난 loop 는 틀린 것
+const std::array<double, 3> kChainSigma{0.02, 0.02, 0.5 * 3.14159265358979323846 / 180.0};  // 이웃 keyframe 사이 (매칭으로 잰 것)
+const std::array<double, 3> kLoopSigma{0.05, 0.05, 2.0 * 3.14159265358979323846 / 180.0};
 
 // from 에서 wanted 개쯤을 고르게 골라 out 뒤에 붙인다
 void sample(const ScanPoints& from, std::size_t wanted, ScanPoints& out) {
@@ -63,6 +79,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   points_max_height_ = declare_parameter<double>("points_max_height", 0.5);
   map_surface_topic_ = declare_parameter<std::string>("map_surface_topic", std::string(), msgs::rcl_interfaces::ParameterDescriptor{.read_only = true});
   map_surface_resolution_ = declare_parameter<double>("map_surface_resolution", 0.02, positive);
+  map_surface_save_resolution_ = declare_parameter<double>("map_surface_save_resolution", 0.005, positive);
   points_floor_slope_ = declare_parameter<double>("points_floor_slope", 0.0, [](const double& v) { return v >= 0.0 && v < 1.0; });
   body_clear_radius_ = declare_parameter<double>("body_clear_radius", 0.0, [](const double& v) { return v >= 0.0 && v < 2.0; });
   wall_yaw_lock_ = declare_parameter<bool>("wall_yaw_lock", false);
@@ -83,6 +100,11 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   min_score_ = declare_parameter<double>("min_score", 0.55,
                                          [](const double& value) { return value >= 0.0 && value <= 1.0; });
   motion_filter_max_distance_ = declare_parameter<double>("motion_filter_max_distance", 0.05, positive);
+  loop_closure_ = declare_parameter<bool>("loop_closure", true);
+  loop_min_score_ = declare_parameter<double>("loop_min_score", 0.65, [](const double& v) { return v > 0.0 && v < 1.0; });
+  loop_search_radius_ = declare_parameter<double>("loop_search_radius", 1.0, positive);
+  loop_min_travel_ = declare_parameter<double>("loop_min_travel", 3.0, positive);
+  submap_length_ = declare_parameter<double>("submap_length", 1.0, nonnegative);  // 시뮬 비교 (2026-12-18): 0 (RTAB-Map 식) · 0.5 · 1 · 2 m 중 1 m 가 세 조건 모두 고르다
   motion_filter_max_angle_ = declare_parameter<double>("motion_filter_max_angle", 3.0 * kDegreesToRadians, positive);
   num_matching_points_ = declare_parameter("num_matching_points", 60,
                                            [](const std::int64_t& value) { return value > 0; });
@@ -93,6 +115,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   grid_ = std::make_unique<ProbabilityGrid>(resolution_.value());
   listener_ = std::make_unique<srf_tf::TransformListener>(buffer_, *this);
   points_min_range_ = declare_parameter<double>("points_min_range", 0.0, [](double value) { return value >= 0.0; });
+  points_max_range_ = declare_parameter<double>("points_max_range", 0.0, [](double value) { return value >= 0.0; });
   points_exclude_boxes_ = declare_parameter<std::string>("points_exclude_boxes", std::string(), [](const std::string& value) { return parse_exclude_boxes(value).has_value(); });
   // 자기 몸 거르기 (URDF 충돌 모양): padding 0 = 끈다. package_path 는 메시 (package://) 를 찾는 폴더
   points_self_filter_padding_ = declare_parameter<double>("points_self_filter_padding", 0.0, [](double value) { return value >= 0.0 && value < 0.5; });
@@ -128,6 +151,18 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   }
   // 지도 저장 · 불러오기 때 map_catalog 가 부른다 (ROS 2 cartographer 의 write_state 와 같은 자리): 영상 랜드마크를 지도 폴더의 파일로
   create_service<msgs::String, msgs::Bool>(this->name() + "/write_state", [this](const msgs::String& request) {
+    // 3D 지도 원본 (request.data 는 지도 폴더의 slam_state.bin — 같은 폴더의 surface.ply 를 덮는다). 위치 잡기 중에는 쌓은 것이 없어 건드리지 않는다
+    msgs::PointCloud2 full;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (mode_str_ == "mapping" && !surface_.empty()) full = surface_cloud(map_surface_save_resolution_.value());  // 위치 잡기의 surface_ 는 지금 한 장뿐 — 지도의 surface.ply 를 덮지 않는다
+    }
+    if (full.width > 0) {
+      const auto path = (std::filesystem::path(request.data).parent_path() / "surface.ply").string();
+      const bool saved = srf_engine::write_ply(path, full);
+      logger().info("Cartographer: 3D 지도 %u 점 저장 %s (%s)", full.width, saved ? "됨" : "실패", path.c_str());
+      if (!saved) return msgs::Bool{false};
+    }
     std::lock_guard<std::mutex> lock(visual_mutex_);
     auto all = map_landmarks_;
     all.insert(all.end(), visual_landmarks_.begin(), visual_landmarks_.end());
@@ -162,6 +197,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   logger().info("Cartographer: map=%s odom=%s scan=%s points=%s resolution=%.2f",
                 map_frame_.value().c_str(), odom_frame_.value().c_str(), scan_topic_.value().c_str(),
                 points_topic_.value().c_str(), resolution_.value());
+  loop_thread_ = std::thread([this] { loop_worker(); });
 }
 
 std::string CartographerNode::mode() const {
@@ -170,6 +206,12 @@ std::string CartographerNode::mode() const {
 }
 
 CartographerNode::~CartographerNode() {
+  {
+    std::lock_guard<std::mutex> lock(loop_mutex_);
+    loop_stop_ = true;
+  }
+  loop_cv_.notify_all();
+  if (loop_thread_.joinable()) loop_thread_.join();
   shutdown();  // 타이머·구독 콜백이 멤버를 만지기 전에 멈춘다
 }
 
@@ -198,6 +240,11 @@ Pose2 CartographerNode::map_to_odom() const {
   return map_to_odom_;
 }
 
+std::size_t CartographerNode::loop_closures() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return loop_closures_;
+}
+
 std::string CartographerNode::slam_status() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return mode_str_;
@@ -211,6 +258,13 @@ void CartographerNode::set_mode(const std::string& mode) {
     }
     mode_str_ = mode;
     has_last_inserted_ = false;
+    keyframes_.clear();
+    keyframe_poses_.clear();
+    submaps_.clear();
+    submap_travel_ = 0.0;
+    loop_edges_.clear();
+    loop_closures_ = 0;
+    ++keyframe_generation_;
     surface_.clear();  // 새 지도 · 위치 잡기 · 쉼: 쌓던 3D 는 버린다 (빈 것을 내 costmap · viz 에 남은 것을 지운다 — 저장은 그 전에 끝났다)
     cloud3d_fresh_ = false;
     surface_dirty_ = true;
@@ -229,9 +283,8 @@ void CartographerNode::set_mode(const std::string& mode) {
       grid_ = external_map_ ? std::make_unique<ProbabilityGrid>(
                                   ProbabilityGrid::from_message(*external_map_))
                             : std::make_unique<ProbabilityGrid>(resolution_.value());
-      // 지도 원점 = 저장 당시 출발점이라는 가정으로 재출발하고, 첫 매칭은 넓게 찾는다.
-      // (2D Pose를 주지 않아도 몇 스캔 안에 붙게 하기 위함)
-      map_to_odom_ = {0.0, 0.0, 0.0};
+      // map → odom 은 그대로 둔다: 켠 직후엔 0 (지도 원점 = 출발점), 방금 만든 지도를 다시 부르면 SLAM 이 바퀴 미끄러짐을 고친 값이 남아야
+      // 로봇이 그 자리에 있다 (버리면 그만큼 튀고, 그 위치가 '마지막 위치' 로 적힌다). 첫 매칭은 넓게 찾는다
       localized_ = false;
       has_last_match_ = false;
       relocalize_ = true;
@@ -299,7 +352,7 @@ void CartographerNode::on_points(const msgs::PointCloud2& cloud) {
   ScanPoints floor;
   SurfacePoints surface;
   auto projected = project(cloud, *odom_from_cloud, points_min_height_.value(), points_max_height_.value(), resolution_.value(), points_floor_slope_.value(), &floor, points_min_range_.value(), exclude_filter(cloud.header.frame_id, cloud.header.stamp),
-                           map_surface_topic_.value().empty() ? nullptr : &surface);
+                           map_surface_topic_.value().empty() ? nullptr : &surface, points_max_range_);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (cloud_stamp_ < 0.0) {  // 첫 장: 클라우드가 실제로 들어오는지 · 높이 구간에 얼마나 남는지 한 번 알린다
@@ -358,7 +411,12 @@ void CartographerNode::on_visual(const msgs::PointCloud2& cloud) {
                                              std::abs(mount.rotation.x * visual_mount_.rotation.x + mount.rotation.y * visual_mount_.rotation.y + mount.rotation.z * visual_mount_.rotation.z + mount.rotation.w * visual_mount_.rotation.w) < 0.99999);
   visual_mount_ = mount;
   bool revisited = false;
-  if (has_visual_key_ && !arm_moved) {
+  // 바퀴가 그대로면 (서 있다) 영상으로 고치지도, 기준 장을 바꾸지도 않는다: 짝이 모자란 장마다 기준 장을 갈면 장마다의 측정 잡음이 쌓여
+  //   서 있는 로봇의 방향이 흘렀다 (실기 2026-12-18: 90 초에 −5° → −8°, 맞는 짝 0 ~ 33)
+  const bool still = visual_last_odom_ && std::hypot(base_in_odom[0] - (*visual_last_odom_)[0], base_in_odom[1] - (*visual_last_odom_)[1]) < 0.002 &&
+                     std::abs(wrap_angle(base_in_odom[2] - (*visual_last_odom_)[2])) < 0.1 * kDegreesToRadians;
+  visual_last_odom_ = base_in_odom;
+  if (has_visual_key_ && !arm_moved && !still) {
     // odom 과 터무니없이 다르면 (엉뚱한 짝 · 움직이는 물체가 화면을 채웠다) 안 믿는다
     const auto against = [&](const VisualFrame& key, const Pose2& key_pose, int least) {
       const auto found = visual_motion(key, frame);
@@ -429,7 +487,7 @@ void CartographerNode::on_visual(const msgs::PointCloud2& cloud) {
   }
   // 기준 장을 바꾼다: 놓쳤다 · 겹치는 곳이 줄었다 · 많이 움직였다
   const Pose2 since = has_visual_key_ ? compose(inverse(visual_key_pose_), base) : Pose2{0.0, 0.0, 0.0};
-  if (arm_moved || inliers < 40 || std::hypot(since[0], since[1]) > 0.25 || std::abs(since[2]) > 15.0 * kDegreesToRadians) {
+  if (arm_moved || (!still && inliers < 40) || std::hypot(since[0], since[1]) > 0.25 || std::abs(since[2]) > 15.0 * kDegreesToRadians) {
     has_visual_key_ = static_cast<int>(frame.features.size()) >= kVisualMinInliers;
     // 새로 본 곳이면 랜드마크로 남긴다 (다시 왔을 때 맞출 장). kVisualLandmarks 장까지만 — shortcut: 넓은 곳은 오래된 것부터 잊는다, 그런 곳을 다니게 되면 자리별로 솎아 낸다. 지도 저장 때 write_state 로 같이 저장된다.
     const bool known = std::any_of(visual_landmarks_.begin(), visual_landmarks_.end(), [&](const auto& landmark) {  // 바로 곁에 이미 있다 (못 맞췄어도 또 남기지 않는다)
@@ -544,6 +602,7 @@ void CartographerNode::update(double stamp, const std::string& frame, const Scan
   ScanPoints extra_floor;  // 클라우드가 바닥을 본 점 (같은 좌표)
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (relocalize_ && stamp < relocalize_next_) return;  // 넓게 맞추기 다시 하기는 kRelocalizeRetry 마다 (Pi CPU)
     if ((mode == "localization" || mode == "mapping") && localized_ && has_last_match_ && !relocalize_ &&
         std::hypot(sensor_in_odom[0] - last_match_odom_[0], sensor_in_odom[1] - last_match_odom_[1]) <
             kMatchMinLinear &&
@@ -635,6 +694,7 @@ void CartographerNode::update(double stamp, const std::string& frame, const Scan
         pose = widened ? found : observable_correction(pose, found, sampled);
       } else {
         ++rejected_;
+        if (widened) relocalize_ = true, relocalize_next_ = stamp + kRelocalizeRetry;  // 지도 load · initialpose 뒤 넓게 찾기가 실패: 서 있어도 맞을 때까지 다시
       }
     } else if (mode == "localization") {
       if (std::getenv("SRF_CARTOGRAPHER_MATCH_DEBUG")) logger().info("MATCH t=%.2f 지도가 비었다", stamp);
@@ -642,43 +702,52 @@ void CartographerNode::update(double stamp, const std::string& frame, const Scan
     }
 
     map_to_odom_ = compose(pose, inverse(sensor_in_odom));
+    const auto add_surface = [this](std::uint32_t keyframe) {  // 받은 3D 구름을 map 좌표로 surface_ 에
+      cloud3d_fresh_ = false;
+      const double r = map_surface_save_resolution_.value();
+      const double mc = std::cos(map_to_odom_[2]), ms = std::sin(map_to_odom_[2]);
+      const bool colored = cloud3d_in_odom_.colors.size() == cloud3d_in_odom_.points.size();
+      const auto key = [r](float v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(v / r)) & 0x1FFFFF); };  // 칸 번호 21 비트씩 (5 mm 칸이면 ±5 km)
+      for (std::size_t n = 0; n < cloud3d_in_odom_.points.size(); ++n) {
+        const auto& p = cloud3d_in_odom_.points[n];
+        const std::array<float, 3> q{static_cast<float>(map_to_odom_[0] + mc * p[0] - ms * p[1]), static_cast<float>(map_to_odom_[1] + ms * p[0] + mc * p[1]), p[2]};
+        surface_[(key(q[0]) << 42) | (key(q[1]) << 21) | key(q[2])] = {q, colored ? cloud3d_in_odom_.colors[n] : std::array<std::uint8_t, 3>{200, 200, 200}, keyframe};
+      }
+      surface_dirty_ = true;
+    };
     ++scans_;
     localized_ = true;
+    if (mode == "localization" && cloud3d_fresh_) {  // 위치 잡기: 지도는 그대로, Live 3D 에는 지금 보고 있는 한 장만 (쌓지 않는다)
+      surface_.clear();
+      add_surface(0);
+    }
     if (mode == "mapping" && moved(pose)) {
-      const double c = std::cos(pose[2]);
-      const double s = std::sin(pose[2]);
-      const auto in_map = [&](const ScanPoints& from) {
-        std::vector<std::pair<double, double>> hits;
-        hits.reserve(from.size());
-        for (const auto& [px, py] : from) {
-          hits.emplace_back(pose[0] + c * px - s * py, pose[1] + s * px + c * py);
-        }
-        return hits;
-      };
-      const auto origin = in_map(extra_origin);
-      grid_->insert_points(in_map(extra), origin.empty() ? std::nullopt : std::optional(origin[0]), in_map(extra_floor));
-      grid_->insert({pose[0], pose[1]}, in_map(points));
-      if (cloud3d_fresh_ && !extra.empty()) {  // 이번 매칭에 그 구름이 섞였다 (같은 장을 두 번 넣지 않는다)
-        cloud3d_fresh_ = false;
-        const double r = map_surface_resolution_.value();
-        const double mc = std::cos(map_to_odom_[2]), ms = std::sin(map_to_odom_[2]);
-        const bool colored = cloud3d_in_odom_.colors.size() == cloud3d_in_odom_.points.size();
-        for (std::size_t n = 0; n < cloud3d_in_odom_.points.size(); ++n) {
-          const auto& p = cloud3d_in_odom_.points[n];
-          const std::array<float, 3> q{static_cast<float>(map_to_odom_[0] + mc * p[0] - ms * p[1]), static_cast<float>(map_to_odom_[1] + ms * p[0] + mc * p[1]), p[2]};
-          // 칸 번호 21 비트씩 (2 cm 칸이면 ±20 km)
-          const auto key = [r](float v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(v / r)) & 0x1FFFFF); };
-          surface_[(key(q[0]) << 42) | (key(q[1]) << 21) | key(q[2])] = {q, colored ? cloud3d_in_odom_.colors[n] : std::array<std::uint8_t, 3>{200, 200, 200}};
-        }
-        surface_dirty_ = true;
+      auto frame = std::make_shared<Keyframe>();
+      frame->scan = points, frame->cloud = std::move(extra), frame->floor = std::move(extra_floor);
+      if (!extra_origin.empty()) frame->origin = extra_origin[0];
+      if (!keyframe_poses_.empty()) frame->from_previous = compose(inverse(keyframe_poses_.back()), pose), frame->chained = true;
+      if (!keyframe_poses_.empty()) submap_travel_ += std::hypot(pose[0] - keyframe_poses_.back()[0], pose[1] - keyframe_poses_.back()[1]);
+      if (submaps_.empty() || submap_travel_ >= submap_length_.value()) {  // 새 묶음: 지금 자세가 그 원점 (0 m 면 keyframe 마다 — RTAB-Map 처럼 마디 = keyframe)
+        submap_travel_ = 0.0;
+        submaps_.push_back({pose, std::make_shared<ProbabilityGrid>(resolution_.value()), keyframes_.size(), 0});
       }
-      if (const double radius = body_clear_radius_.value(); radius > 0.0) {  // 로봇이 서 있는 자리는 비었다 (카메라는 발밑을 못 본다 — 지나온 길이 모름으로 남는다)
-        std::vector<std::pair<double, double>> body;
-        const double step = resolution_.value();
-        for (double dx = -radius; dx <= radius; dx += step)
-          for (double dy = -radius; dy <= radius; dy += step)
-            if (std::hypot(dx, dy) <= radius) body.emplace_back(pose[0] + dx, pose[1] + dy);
-        grid_->insert_points({}, std::pair(pose[0], pose[1]), body);
+      frame->submap = submaps_.size() - 1;
+      frame->local = compose(inverse(submaps_.back().pose), pose);
+      insert_keyframe(*submaps_.back().grid, *frame, frame->local, body_clear_radius_.value());
+      ++submaps_.back().count;
+      insert_keyframe(*grid_, *frame, pose, body_clear_radius_.value());
+      const bool had_cloud = !frame->cloud.empty();
+      keyframes_.push_back(std::move(frame));
+      keyframe_poses_.push_back(pose);
+      const auto keyframe = static_cast<std::uint32_t>(keyframes_.size() - 1);
+      if (cloud3d_fresh_ && had_cloud) add_surface(keyframe);  // 이번 매칭에 그 구름이 섞였다 (같은 장을 두 번 넣지 않는다)
+      if (loop_closure_.value() && keyframes_.size() >= 20 && std::abs(stamp - loop_tried_) >= kLoopPeriod) {
+        loop_tried_ = stamp;
+        {
+          std::lock_guard<std::mutex> wake(loop_mutex_);
+          loop_wanted_ = true;
+        }
+        loop_cv_.notify_one();
       }
       last_inserted_ = pose;
       has_last_inserted_ = true;
@@ -739,28 +808,41 @@ void CartographerNode::on_initial_pose(const msgs::PoseWithCovarianceStamped& me
                     kDegreesToRadians);
 }
 
-void CartographerNode::publish_surface() {
-  if (map_surface_topic_.value().empty()) return;
+msgs::PointCloud2 CartographerNode::surface_cloud(double cell) const {
   std::vector<std::array<float, 3>> points;
   std::vector<std::array<std::uint8_t, 3>> colors;
+  points.reserve(surface_.size());
+  colors.reserve(surface_.size());
+  std::unordered_set<std::uint64_t> taken;  // 쌓은 칸보다 성기게 낼 때: 칸마다 한 점
+  const bool thin = cell > map_surface_save_resolution_.value();
+  // 벽 높이 구간의 점은 2D 지도가 벽이라고 하는 칸 것만 낸다: 3D 는 한 번 찍힌 칸을 다 남겨 (깊이 잡음 · 자세 오차) 벽이 한 칸씩 두꺼워지고,
+  //   costmap 3D 층이 그 점으로 좁은 길을 막았다 (시험: 목표 4 개 다 되던 lidar+camera 도 3 번 중 1 번 실패). 2D 확률 격자는 지나가며 본 잡음을 지운다
+  const double low = points_min_height_.value(), high = points_max_height_.value();
+  for (const auto& [key, value] : surface_) {
+    (void)key;
+    const auto& p = value.at;
+    if (p[2] >= low && p[2] <= high && grid_ && grid_->probability_at(p[0], p[1]) <= kSurfaceWall) continue;
+    if (thin) {
+      const auto index = [cell](float v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(v / cell)) & 0x1FFFFF); };
+      if (!taken.insert((index(p[0]) << 42) | (index(p[1]) << 21) | index(p[2])).second) continue;
+    }
+    points.push_back(p);
+    colors.push_back(value.color);
+  }
+  return make_cloud(points, colors, map_frame_.value(), now());
+}
+
+void CartographerNode::publish_surface() {
+  if (map_surface_topic_.value().empty()) return;
+  msgs::PointCloud2 cloud;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!surface_dirty_ || (!surface_.empty() && now() - surface_published_ < kSurfacePeriod)) return;
     surface_dirty_ = false;
     surface_published_ = now();
-    points.reserve(surface_.size());
-    colors.reserve(surface_.size());
-    // 벽 높이 구간의 점은 2D 지도가 벽이라고 하는 칸 것만 낸다: 3D 는 한 번 찍힌 칸을 다 남겨 (깊이 잡음 · 자세 오차) 벽이 한 칸씩 두꺼워지고,
-    //   costmap 3D 층이 그 점으로 좁은 길을 막았다 (시험: 목표 4 개 다 되던 lidar+camera 도 3 번 중 1 번 실패). 2D 확률 격자는 지나가며 본 잡음을 지운다
-    const double low = points_min_height_.value(), high = points_max_height_.value();
-    for (const auto& [key, value] : surface_) {
-      (void)key;
-      if (value.first[2] >= low && value.first[2] <= high && grid_ && grid_->probability_at(value.first[0], value.first[1]) <= kSurfaceWall) continue;
-      points.push_back(value.first);
-      colors.push_back(value.second);
-    }
+    cloud = surface_cloud(map_surface_resolution_.value());
   }
-  publish(map_surface_topic_.value(), make_cloud(points, colors, map_frame_.value(), now()), QOS_LATCHED);
+  publish(map_surface_topic_.value(), cloud, QOS_LATCHED);
 }
 
 void CartographerNode::publish_map() {
@@ -820,6 +902,190 @@ bool CartographerNode::moved(const Pose2& pose) const {
   return std::hypot(pose[0] - last_inserted_[0], pose[1] - last_inserted_[1]) >=
              motion_filter_max_distance_.value() ||
          turn >= motion_filter_max_angle_.value();
+}
+
+void CartographerNode::insert_keyframe(ProbabilityGrid& grid, const Keyframe& frame, const Pose2& pose, double body_radius) {
+  const double c = std::cos(pose[2]), s = std::sin(pose[2]);
+  const auto in_map = [&](const ScanPoints& from) {
+    std::vector<std::pair<double, double>> hits;
+    hits.reserve(from.size());
+    for (const auto& [px, py] : from) hits.emplace_back(pose[0] + c * px - s * py, pose[1] + s * px + c * py);
+    return hits;
+  };
+  std::optional<std::pair<double, double>> origin;
+  if (frame.origin) origin = in_map({*frame.origin})[0];
+  grid.insert_points(in_map(frame.cloud), origin, in_map(frame.floor));
+  grid.insert({pose[0], pose[1]}, in_map(frame.scan));
+  if (body_radius > 0.0) {  // 로봇이 서 있는 자리는 비었다 (카메라는 발밑을 못 본다 — 지나온 길이 모름으로 남는다)
+    std::vector<std::pair<double, double>> body;
+    const double step = grid.resolution();
+    for (double dx = -body_radius; dx <= body_radius; dx += step)
+      for (double dy = -body_radius; dy <= body_radius; dy += step)
+        if (std::hypot(dx, dy) <= body_radius) body.emplace_back(pose[0] + dx, pose[1] + dy);
+    grid.insert_points({}, std::pair(pose[0], pose[1]), body);
+  }
+}
+
+void CartographerNode::loop_worker() {
+  std::unique_lock<std::mutex> lock(loop_mutex_);
+  for (;;) {
+    loop_cv_.wait(lock, [this] { return loop_wanted_ || loop_stop_; });
+    if (loop_stop_) return;
+    loop_wanted_ = false;
+    lock.unlock();
+    try {
+      try_close_loop();
+    } catch (const std::exception& error) {
+      logger().warn("Cartographer: loop 찾기 실패: %s", error.what());
+    }
+    lock.lock();
+  }
+}
+
+bool CartographerNode::try_close_loop() {
+  std::vector<std::shared_ptr<const Keyframe>> frames;
+  std::vector<Pose2> poses;
+  std::vector<Submap> submaps;  // 격자는 shared_ptr — 다 찬 묶음은 더 안 바뀐다
+  std::vector<PoseGraphEdge> loops;
+  std::uint64_t generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (mode_str_ != "mapping") return false;
+    frames = keyframes_, poses = keyframe_poses_, submaps = submaps_, loops = loop_edges_, generation = keyframe_generation_;
+  }
+  if (frames.size() < 20 || submaps.size() < 2) return false;
+  const bool debug = std::getenv("SRF_CARTOGRAPHER_LOOP_DEBUG") != nullptr;
+  const std::size_t k = frames.size() - 1, n = frames.size();
+  std::vector<double> travel(n, 0.0);  // 처음부터 지나온 길이
+  for (std::size_t i = 1; i < n; ++i) travel[i] = travel[i - 1] + std::hypot(poses[i][0] - poses[i - 1][0], poses[i][1] - poses[i - 1][1]);
+  if (!loops.empty() && travel[k] - travel[loops.back().to] < kLoopRepeatTravel) return false;
+  // 다 찬 묶음 중, 떠난 지 loop_min_travel 넘었고 그 안의 keyframe 이 지금 자세에 가장 가까운 것
+  const double min_travel = loop_min_travel_.value();
+  std::size_t anchor = submaps.size();
+  double nearest = loop_search_radius_.value();
+  for (std::size_t s = 0; s + 1 < submaps.size(); ++s) {
+    const std::size_t last = submaps[s].first + submaps[s].count - 1;
+    if (travel[k] - travel[last] < min_travel) continue;
+    for (std::size_t i = submaps[s].first; i <= last; ++i) {
+      const double d = std::hypot(poses[i][0] - poses[k][0], poses[i][1] - poses[k][1]);
+      if (d < nearest) nearest = d, anchor = s;
+    }
+  }
+  if (anchor == submaps.size()) return false;
+  const Submap& old = submaps[anchor];
+  // 맞출 지도: 둘레 (kLoopSubmapRadius) 의 옛 묶음들을 찾은 묶음 좌표로 겹친 지역 지도
+  ProbabilityGrid target(resolution_.value());
+  for (std::size_t s = 0; s + 1 < submaps.size(); ++s) {
+    const std::size_t last = submaps[s].first + submaps[s].count - 1;
+    if (travel[k] - travel[last] < min_travel) continue;
+    bool near = false;
+    for (std::size_t i = submaps[s].first; i <= last && !near; ++i) near = std::hypot(poses[i][0] - poses[k][0], poses[i][1] - poses[k][1]) < kLoopSubmapRadius;
+    if (near) target.overlay(*submaps[s].grid, compose(inverse(old.pose), submaps[s].pose));
+  }
+  // 맞출 점: 최근 keyframe 들 (좁은 시야 — 한 장으로는 모자라다) 을 지금 자세 좌표로
+  ScanPoints recent;
+  for (std::size_t i = k + 1; i-- > 0 && travel[k] - travel[i] < kLoopQueryTravel;) {
+    const Pose2 rel = compose(inverse(poses[k]), poses[i]);
+    const double c = std::cos(rel[2]), s = std::sin(rel[2]);
+    for (const auto* from : {&frames[i]->scan, &frames[i]->cloud})
+      for (const auto& [px, py] : *from) recent.emplace_back(rel[0] + c * px - s * py, rel[1] + s * px + c * py);
+  }
+  ScanPoints query;
+  sample(recent, 300, query);
+  if (query.size() < 80 || target.empty()) return false;
+  {  // 점이 한 직선 (벽 한 면) 뿐이면 그 방향 자리를 모른다 — 벽을 따라 미끄러진 자리도 똑같이 맞는다 (시뮬: 점 55 개 · 점수 0.81 로 46 cm 엉뚱하게 옮겼다)
+    double mx = 0.0, my = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
+    const double count = static_cast<double>(query.size());
+    for (const auto& [x, y] : query) mx += x, my += y;
+    mx /= count, my /= count;
+    for (const auto& [x, y] : query) sxx += (x - mx) * (x - mx), syy += (y - my) * (y - my), sxy += (x - mx) * (y - my);
+    sxx /= count, syy /= count, sxy /= count;
+    const double thin = (sxx + syy) / 2.0 - std::hypot((sxx - syy) / 2.0, sxy);  // 작은 고유값 (분산)
+    if (thin < kLoopMinSpread * kLoopMinSpread) {
+      if (debug) logger().info("LOOP 묶음 %zu ↔ keyframe %zu: 점이 한 직선 (폭 %.3f m) — 안 맞춘다", anchor, k, std::sqrt(std::max(0.0, thin)));
+      return false;
+    }
+  }
+  // 옛 묶음 (자기 좌표) 에 맞춘다: 예상 = 그 묶음에서 본 지금 자세
+  const Pose2 guess = compose(inverse(old.pose), poses[k]);
+  const auto [found, score] = match(target, query, guess, kLoopLinearWindow, kLoopAngularWindow, 0.0, 0.0);
+  if (debug) logger().info("LOOP 묶음 %zu ↔ keyframe %zu (%.2f m) · 점 %zu · 점수 %.3f", anchor, k, nearest, query.size(), score);
+  if (score < loop_min_score_.value()) return false;
+  {  // 한 번에 옮기는 양: 그 고리를 도는 동안 쌓일 만한 밀림까지만
+    const double length = travel[k] - travel[old.first];
+    const Pose2 step = compose(inverse(guess), found);
+    if (std::hypot(step[0], step[1]) > kLoopDriftBase + kLoopDriftPerMeter * length ||
+        std::abs(step[2]) > kLoopDriftBaseAngle + kLoopDriftAnglePerMeter * length) {
+      if (debug) logger().info("LOOP 묶음 %zu ↔ keyframe %zu: 옮길 양 %.2f m %.1f° 가 고리 %.1f m 의 밀림보다 크다 — 버림", anchor, k, std::hypot(step[0], step[1]), step[2] / kDegreesToRadians, length);
+      return false;
+    }
+  }
+  // 그래프: 마디 = keyframe (0 ~ n-1) · 묶음 (n + s). 이음 = 이웃 keyframe · 묶음 ↔ 그 안 keyframe · loop (묶음 ↔ 지금 keyframe)
+  loops.push_back({n + anchor, k, found, kLoopSigma});
+  std::vector<PoseGraphEdge> fixed;
+  for (std::size_t i = 1; i < n; ++i)
+    if (frames[i]->chained) fixed.push_back({i - 1, i, frames[i]->from_previous, kChainSigma});
+  for (std::size_t i = 0; i < n; ++i) fixed.push_back({n + frames[i]->submap, i, frames[i]->local, kSubmapSigma});
+  std::vector<Pose2> start = poses;
+  for (const auto& submap : submaps) start.push_back(submap.pose);
+  const auto solve_start = std::chrono::steady_clock::now();
+  std::vector<Pose2> optimized;
+  for (int attempt = 0; attempt < 2; ++attempt) {  // 풀고 나서도 크게 어긋난 loop 는 틀린 것 — 빼고 한 번 더
+    auto edges = fixed;
+    edges.insert(edges.end(), loops.begin(), loops.end());
+    optimized = start;
+    optimize_pose_graph(optimized, edges);
+    const auto bad = [&](const PoseGraphEdge& edge) {
+      const Pose2 e = edge_error(optimized, edge);
+      return std::hypot(e[0], e[1]) > kLoopGateLinear || std::abs(e[2]) > kLoopGateAngular;
+    };
+    if (bad(loops.back())) {
+      if (debug) logger().info("LOOP 묶음 %zu ↔ keyframe %zu: 풀고 나서도 어긋난다 — 버림", anchor, k);
+      return false;
+    }
+    const auto before = loops.size();
+    loops.erase(std::remove_if(loops.begin(), loops.end(), bad), loops.end());
+    if (loops.size() == before) break;
+  }
+  const Pose2 shift = compose(optimized[k], inverse(poses[k]));  // 마지막 keyframe 이 옮겨진 만큼 (그 뒤에 생긴 것 · 지금 자세)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (generation != keyframe_generation_ || mode_str_ != "mapping") return false;
+    std::vector<Pose2> moves(keyframes_.size(), shift);  // keyframe 마다 옮긴 만큼 (map 에서 왼쪽에 곱한다) — 3D 점
+    for (std::size_t i = 0; i < n; ++i) moves[i] = compose(optimized[i], inverse(poses[i])), keyframe_poses_[i] = optimized[i];
+    for (std::size_t i = n; i < keyframes_.size(); ++i) keyframe_poses_[i] = compose(shift, keyframe_poses_[i]);
+    for (std::size_t s = 0; s < submaps_.size(); ++s) submaps_[s].pose = s < submaps.size() ? optimized[n + s] : compose(shift, submaps_[s].pose);
+    // 전체 지도 = 묶음들을 새 자세로 겹친 것 (층)
+    auto grid = std::make_unique<ProbabilityGrid>(resolution_.value());
+    for (const auto& submap : submaps_) grid->overlay(*submap.grid, submap.pose);
+    grid_ = std::move(grid);
+    map_to_odom_ = compose(shift, map_to_odom_);
+    last_inserted_ = compose(shift, last_inserted_);
+    loop_edges_ = loops;
+    ++loop_closures_;
+    dirty_ = true;
+    // 3D 점도 넣은 keyframe 이 옮겨진 만큼. shortcut: mutex_ 를 잡고 한다 (수백만 점이면 Pi 에서 1 초쯤 자세가 멈춘다), 잦아지면 밖에서 옮기고 바꿔 끼운다
+    if (!surface_.empty()) {
+      const double r = map_surface_save_resolution_.value();
+      const auto cell = [r](float v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(v / r)) & 0x1FFFFF); };
+      std::unordered_map<std::uint64_t, SurfaceCell> moved;
+      moved.reserve(surface_.size());
+      for (const auto& [key, value] : surface_) {
+        (void)key;
+        const Pose2& m = moves[std::min<std::size_t>(value.keyframe, moves.size() - 1)];
+        const double c = std::cos(m[2]), s = std::sin(m[2]);
+        SurfaceCell next = value;
+        next.at = {static_cast<float>(m[0] + c * value.at[0] - s * value.at[1]), static_cast<float>(m[1] + s * value.at[0] + c * value.at[1]), value.at[2]};
+        moved[(cell(next.at[0]) << 42) | (cell(next.at[1]) << 21) | cell(next.at[2])] = next;
+      }
+      surface_ = std::move(moved);
+      surface_dirty_ = true;
+    }
+  }
+  logger().info("Cartographer: loop 닫음 #%zu — 묶음 %zu ↔ keyframe %zu (점수 %.2f · 묶음 %zu 개), 지금 자세를 %.3f m %.1f° 옮김 · %.0f ms", loop_closures(), anchor, k, score,
+                submaps.size(), std::hypot(shift[0], shift[1]), shift[2] / kDegreesToRadians,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - solve_start).count());
+  return true;
 }
 
 }  // namespace srf_cartographer

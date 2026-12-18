@@ -2,6 +2,8 @@
 
 #include <unordered_map>
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -11,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "srf_cartographer/pose_graph.hpp"
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
 #include "srf_cartographer/visual_odometry.hpp"
@@ -50,6 +53,7 @@ class CartographerNode final : public srf_engine::Node {
   [[nodiscard]] std::size_t map_cells() const;
   [[nodiscard]] Pose2 map_to_odom() const;
   [[nodiscard]] std::string slam_status() const;
+  [[nodiscard]] std::size_t loop_closures() const;  // 닫은 loop 수 (이번 지도)
   // 마지막 스캔이 콜백에 도착한 시각과 스캔 시각의 차 (시뮬레이션 초). 고배속에서
   // 엔진이 못 따라가면 커진다 → 시뮬레이터 속도 governor가 이 값을 보고 속도를 낮춘다.
   [[nodiscard]] double scan_lag() const {
@@ -70,6 +74,8 @@ class CartographerNode final : public srf_engine::Node {
   void on_map(const srf_engine::msgs::OccupancyGrid& map);
   void on_initial_pose(const srf_engine::msgs::PoseWithCovarianceStamped& message);
   void publish_map();
+  // 쌓은 3D 점을 cell 칸마다 한 점으로, 벽 높이 구간은 2D 벽 칸 것만 (mutex_ 를 잡고 부른다)
+  [[nodiscard]] srf_engine::msgs::PointCloud2 surface_cloud(double cell) const;
   void publish_surface();  // 3D 지도 (map_surface_topic) — 바뀌었고 kSurfacePeriod 가 지났으면
   void publish_tf();
   void set_mode(const std::string& mode);
@@ -95,18 +101,26 @@ class CartographerNode final : public srf_engine::Node {
   std::size_t visual_revisits_ = 0;
   srf_engine::msgs::Transform visual_mount_;  // 지난 장의 base → 카메라 (팔이 움직였나)
   double visual_seen_ = -1.0;                 // 마지막으로 본 장의 시각
+  std::optional<Pose2> visual_last_odom_;     // 지난 장의 base 자세 (odom) — 바퀴가 안 움직였나
   Pose2 visual_correction_{0.0, 0.0, 0.0};    // 영상으로 고친 odom 좌표에서 본 odom 좌표 (지금까지 고친 만큼)
   std::size_t visual_frames_ = 0, visual_tracked_ = 0;
   double visual_stamp_ = -1.0;                // 영상으로 움직임을 구한 마지막 시각 (mutex_)
   srf_engine::Parameter<double> points_min_height_;
-  // 3D 지도: SLAM (mapping) 중 받은 구름을 map 좌표 칸 (map_surface_resolution) 마다 한 점으로 쌓아 map_surface_topic 으로 낸다 ("" = 안 쌓는다).
-  //   map_saver 가 지도와 함께 surface.ply 로 적고, map_server 가 불러올 때 map_surface_loaded 로 낸다 — costmap voxel_layer · viz 3D 가 쓴다
+  // 3D 지도: SLAM (mapping) 중 받은 구름을 map 좌표 칸 (map_surface_save_resolution, depth 픽셀 간격 수준) 마다 한 점으로 쌓아
+  //   map_surface_topic 으로는 map_surface_resolution 칸으로 줄여 낸다 (실시간 화면 · costmap). "" = 안 쌓는다.
+  //   지도 저장 (write_state) 때 쌓은 것 그대로를 surface.ply 로 적고 (map_saver 가 적은 줄인 것을 덮는다), map_server 가 불러올 때 map_surface_loaded 로 낸다 — costmap voxel_layer · viz 3D 가 쓴다
   srf_engine::Parameter<std::string> map_surface_topic_;
   srf_engine::Parameter<double> map_surface_resolution_;
+  srf_engine::Parameter<double> map_surface_save_resolution_;
   SurfacePoints cloud3d_in_odom_;  // 마지막 구름의 3D 점 (odom) — 지도에 넣을 때 한 번 쓴다 (mutex_)
   bool cloud3d_fresh_ = false;
-  // shortcut: 쌓은 점은 넣을 때의 map 자세로 고정 — 뒤의 보정 (되돌아와 맞추기) 으로 옮기지 않고, 치운 물건도 지우지 않는다. 벽이 두 겹으로 보이면 다시 계산한다
-  std::unordered_map<std::uint64_t, std::pair<std::array<float, 3>, std::array<std::uint8_t, 3>>> surface_;  // (mutex_)
+  // 칸마다 마지막 점과 그것을 넣은 keyframe — loop 를 닫으면 그 keyframe 이 옮겨진 만큼 옮긴다. shortcut: 치운 물건은 지우지 않는다
+  struct SurfaceCell {
+    std::array<float, 3> at;
+    std::array<std::uint8_t, 3> color;
+    std::uint32_t keyframe;
+  };
+  std::unordered_map<std::uint64_t, SurfaceCell> surface_;  // (mutex_)
   bool surface_dirty_ = false;
   double surface_published_ = -1e9;
   srf_engine::Parameter<double> points_max_height_;
@@ -120,6 +134,7 @@ class CartographerNode final : public srf_engine::Node {
   srf_engine::Parameter<std::string> package_path_;
   std::shared_ptr<const std::vector<srf_tf::BodyShape>> body_;  // robot_description 에서 (mutex_)
   srf_engine::Parameter<double> points_min_range_;  // 센서에서 이보다 가까운 점은 버린다 (자기 몸 · 최소 거리 안쪽 노이즈) — 센서가 낸 구름을 그대로 받을 때
+  double points_max_range_{0.0};  // 이보다 먼 클라우드 점은 버린다 (0 = 상한 없음)
   srf_engine::Parameter<bool> wall_yaw_lock_;  // 벽 방향으로 방향을 잡는다 (직각 벽이 있는 실내 · 시야가 좁은 센서) — scan_matcher 의 wall_direction
   std::optional<double> wall_reference_;  // 지도의 벽 방향 (rad, mod 90°)
   const ProbabilityGrid* wall_reference_grid_ = nullptr;  // 그 기준을 구한 지도 (바뀌면 다시 구한다)
@@ -159,6 +174,7 @@ class CartographerNode final : public srf_engine::Node {
   srf_engine::Parameter<double> translation_delta_cost_weight_;  // 예상 위치에서 벗어난 만큼 점수 깎기 (0 = 없음)
   srf_engine::Parameter<double> rotation_delta_cost_weight_;
   bool relocalize_ = false;
+  double relocalize_next_ = 0.0;  // 넓게 맞추기가 실패했으면 이때 다시 (서 있어도) — 지도 load 직후 한 번 놓치면 영영 안 맞추던 것
   // 다시 맞출 때 탐색 범위 (initialpose 공분산 3σ, 공분산이 없으면 평소 범위 × kRelocalizeScale)
   double relocalize_linear_ = 0.0;
   double relocalize_angular_ = 0.0;
@@ -172,6 +188,45 @@ class CartographerNode final : public srf_engine::Node {
   double own_map_stamp_ = -1.0;
   std::uint32_t own_map_width_ = 0;
   std::uint32_t own_map_height_ = 0;
+
+  // loop closure (cartographer 의 global SLAM 을 줄인 것): 지도에 넣을 때마다 그 점을 keyframe 으로 남기고,
+  //   예전 keyframe 곁에 돌아오면 (loop_min_travel 넘게 돌아온 뒤 loop_search_radius 안) 그 둘레 keyframe 으로 만든 작은 지도에 최근 점을 넓게 맞춘다.
+  //   맞으면 (loop_min_score) 자세 그래프를 풀고 2D 지도 · 3D 점을 고친 자세로 다시 그린다. 찾기 · 풀기 · 다시 그리기는 loop_thread_ 에서 (매칭을 세우지 않는다)
+  struct Keyframe {
+    ScanPoints scan, cloud, floor;  // 넣을 때의 센서 좌표 (update 의 points · extra · extra_floor)
+    std::optional<std::pair<double, double>> origin;
+    Pose2 from_previous{0.0, 0.0, 0.0};  // 앞 keyframe 에서 본 이 자세 (넣을 때 잰 것 — 그래프의 이음)
+    bool chained = false;
+    std::size_t submap = 0;            // 넣은 묶음
+    Pose2 local{0.0, 0.0, 0.0};        // 그 묶음 좌표에서 본 자세 (넣을 때 정해져 안 바뀐다 — 묶음 안 모양은 고정)
+  };
+  // 묶음 (cartographer 의 submap): 시간 순으로 keyframe kSubmapKeyframes 장씩 모아 자기 좌표계의 격자에 그린다. 묶음마다 map 자세가 하나 —
+  //   전체 지도는 묶음들을 그 자세로 겹친 것 (층). loop 를 닫으면 묶음 자세들을 풀고 다시 겹치기만 한다
+  struct Submap {
+    Pose2 pose{0.0, 0.0, 0.0};
+    std::shared_ptr<ProbabilityGrid> grid;
+    std::size_t first = 0, count = 0;  // keyframe 범위
+  };
+  std::vector<Submap> submaps_;  // (mutex_)
+  double submap_travel_ = 0.0;   // 지금 묶음에서 지나온 길이 (mutex_)
+  static void insert_keyframe(ProbabilityGrid& grid, const Keyframe& frame, const Pose2& pose, double body_radius);
+  void loop_worker();
+  bool try_close_loop();
+  srf_engine::Parameter<bool> loop_closure_;
+  srf_engine::Parameter<double> loop_min_score_;
+  srf_engine::Parameter<double> loop_search_radius_;
+  srf_engine::Parameter<double> loop_min_travel_;
+  srf_engine::Parameter<double> submap_length_;  // m: 묶음 하나의 길이 (0 = keyframe 마다)
+  std::vector<std::shared_ptr<const Keyframe>> keyframes_;  // (mutex_)
+  std::vector<Pose2> keyframe_poses_;                       // map (mutex_)
+  std::vector<PoseGraphEdge> loop_edges_;                   // 받아들인 loop (mutex_)
+  std::uint64_t keyframe_generation_ = 0;                   // 새 지도마다 늘린다 — 일하는 사이 지도가 바뀌면 결과를 버린다 (mutex_)
+  double loop_tried_ = -1e9;                                // (mutex_)
+  std::size_t loop_closures_ = 0;                           // (mutex_)
+  std::mutex loop_mutex_;
+  std::condition_variable loop_cv_;
+  bool loop_wanted_ = false, loop_stop_ = false;  // (loop_mutex_)
+  std::thread loop_thread_;
 
   srf_tf::Buffer buffer_;
   std::unique_ptr<srf_tf::TransformListener> listener_;
