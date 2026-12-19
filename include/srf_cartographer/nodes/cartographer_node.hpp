@@ -135,6 +135,7 @@ class CartographerNode final : public srf_engine::Node {
   std::shared_ptr<const std::vector<srf_tf::BodyShape>> body_;  // robot_description 에서 (mutex_)
   srf_engine::Parameter<double> points_min_range_;  // 센서에서 이보다 가까운 점은 버린다 (자기 몸 · 최소 거리 안쪽 노이즈) — 센서가 낸 구름을 그대로 받을 때
   double points_max_range_{0.0};  // 이보다 먼 클라우드 점은 버린다 (0 = 상한 없음)
+  srf_engine::Parameter<bool> odom_static_;  // odom 이 움직임을 모른다 (손에 든 카메라: odom → base 가 고정 TF) — "odom 이 안 움직였으면 매칭을 건너뛴다" 를 끈다
   srf_engine::Parameter<bool> wall_yaw_lock_;  // 벽 방향으로 방향을 잡는다 (직각 벽이 있는 실내 · 시야가 좁은 센서) — scan_matcher 의 wall_direction
   std::optional<double> wall_reference_;  // 지도의 벽 방향 (rad, mod 90°)
   const ProbabilityGrid* wall_reference_grid_ = nullptr;  // 그 기준을 구한 지도 (바뀌면 다시 구한다)

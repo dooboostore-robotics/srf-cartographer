@@ -108,6 +108,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   motion_filter_max_angle_ = declare_parameter<double>("motion_filter_max_angle", 3.0 * kDegreesToRadians, positive);
   num_matching_points_ = declare_parameter("num_matching_points", 60,
                                            [](const std::int64_t& value) { return value > 0; });
+  odom_static_ = declare_parameter<bool>("odom_static", false);
   match_every_ = declare_parameter("match_every", 1, [](const std::int64_t& value) { return value >= 1; });
   tf_smoothing_ = declare_parameter<double>("tf_smoothing", 0.0,
                                             [](const double& value) { return value >= 0.0 && value < 1.0; });
@@ -603,7 +604,7 @@ void CartographerNode::update(double stamp, const std::string& frame, const Scan
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (relocalize_ && stamp < relocalize_next_) return;  // 넓게 맞추기 다시 하기는 kRelocalizeRetry 마다 (Pi CPU)
-    if ((mode == "localization" || mode == "mapping") && localized_ && has_last_match_ && !relocalize_ &&
+    if (!odom_static_.value() && (mode == "localization" || mode == "mapping") && localized_ && has_last_match_ && !relocalize_ &&
         std::hypot(sensor_in_odom[0] - last_match_odom_[0], sensor_in_odom[1] - last_match_odom_[1]) <
             kMatchMinLinear &&
         std::abs(wrap_angle(sensor_in_odom[2] - last_match_odom_[2])) < kMatchMinAngular) {
@@ -689,6 +690,9 @@ void CartographerNode::update(double stamp, const std::string& frame, const Scan
       const auto [found, value] = match(*grid_, sampled, pose, linear, angular,
                                                       translation_delta_cost_weight_.value(),
                                                       rotation_delta_cost_weight_.value());
+      if (std::getenv("SRF_CARTOGRAPHER_MATCH_DEBUG"))
+        logger().info("MATCH t=%.2f 점 %zu 창 %.2f m %.0f° 예상 (%.2f %.2f %.0f°) → (%.2f %.2f %.0f°) 점수 %.2f %s", stamp, sampled.size(), linear, angular / kDegreesToRadians, pose[0], pose[1],
+                      pose[2] / kDegreesToRadians, found[0], found[1], found[2] / kDegreesToRadians, value, value >= min_score_.value() ? "받음" : "버림");
       if (value >= min_score_.value()) {
         // 점이 평평한 벽 한 면뿐이면 벽을 따라가는 쪽 보정은 버린다 (observable_correction). 지도 load · initialpose 뒤 넓게 찾을 때는 그대로 쓴다
         pose = widened ? found : observable_correction(pose, found, sampled);
