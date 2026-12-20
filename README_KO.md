@@ -2,14 +2,14 @@
 
 # srf-cartographer — 2D SLAM (지도 작성 + 위치 추정)
 
-> **요약**: lidar scan 을 occupancy grid 에 맞춰 보며(scan matching) 로봇 pose 를 보정하고 `map → odom` TF 를 publish 한다. `mapping` 모드에서는 새 지도를 만들어 `map` topic 으로 publish 하고, `localization` 모드에서는 기존 지도에 맞춰 pose 만 보정한다. cartographer_ros(2D)를 단순화해서 옮긴 것이다.
+> **요약**: lidar scan 을 occupancy grid 에 맞춰 보며(scan matching) 로봇 pose 를 보정하고 `map → odom` TF 를 publish 한다. 깊이 카메라의 점 구름(`points_topic`)과 카메라 시각 주행거리계(`visual_topic`)를 입력으로 더할 수 있다. `mapping` 모드에서는 새 지도를 만들어 `map` topic 으로 publish 하고, `localization` 모드에서는 기존 지도에 맞춰 pose 만 보정한다. cartographer_ros(2D)를 단순화해서 옮긴 것이다.
 
 
 [srf family](https://github.com/dooboostore-robotics/srf#the-srf-family) 의 일부: static library 하나, `srf_cartographer`(CMake target `srf_cartographer::srf_cartographer`)이며 [srf-engine](https://github.com/dooboostore-robotics/srf-engine) 과 [srf-tf](https://github.com/dooboostore-robotics/srf-tf) 위에 만들어졌다. srf-engine 에서 떼어 나왔다(예전에는 `srf_engine/nodes/cartographer.hpp` · `srf_engine/cartographer/`, `srf_engine::nodes::Cartographer` · `srf_engine::cartographer::`). node 이름, parameter, topic, TF 는 그대로다.
 
 ## 빌드
 
-srf-engine 을 이 repo 옆에 둔다(또는 `-DSRF_ENGINE_DIR=` 을 넘긴다. 둘 다 없으면 GitHub 에서 한 번 받아 온다):
+srf-engine 과 srf-tf 를 이 repo 옆에 둔다(또는 `-DSRF_ENGINE_DIR=` / `-DSRF_TF_DIR=` 을 넘긴다. 없으면 GitHub 에서 한 번 받아 온다):
 
 ```bash
 git clone https://github.com/dooboostore-robotics/srf-engine.git
@@ -20,7 +20,7 @@ cmake --build build -j 4
 ctest --test-dir build --output-on-failure      # srf_cartographer_tests
 ```
 
-내 프로젝트에서는 srf-engine 다음에:
+내 프로젝트에서는 srf-engine 과 srf-tf 다음에:
 
 ```cmake
 add_subdirectory(../srf-cartographer srf_cartographer)
@@ -213,7 +213,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `min_score` | double | `0.55` | 0~1 | 이보다 낮은 매칭은 버림 |
 | `motion_filter_max_distance` | double | `0.05` | > 0 | 지도에 삽입하기 전 최소 이동 거리(m) |
 | `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | 지도에 삽입하기 전 최소 회전(rad) |
-| `loop_closure` | bool | `true` | | `mapping` 에서 지도에 넣을 때마다 keyframe 으로 남기고 loop 를 닫는다: `loop_min_travel` 넘게 떠났던 keyframe 의 `loop_search_radius` 안으로 돌아오면 최근 점을 그 둘레 옛 묶음들을 겹친 지도에 맞춰 보고 (±0.6 m, ±20°), `loop_min_score` 를 넘으면 2D 자세 그래프 (keyframe + 묶음) 를 풀어 묶음들을 새 자세로 다시 겹치고 3D 점을 그 keyframe 과 함께 옮긴다 (따로 도는 스레드) |
+| `loop_closure` | bool | `true` | | `mapping` 에서 keyframe 이 20 장 쌓이면, 지도에 넣을 때마다 keyframe 으로 남기고 loop 를 닫는다: `loop_min_travel` 넘게 떠났던 keyframe 의 `loop_search_radius` 안으로 돌아오면 최근 점을 그 둘레 옛 묶음들을 겹친 지도에 맞춰 보고 (±0.6 m, ±20°), `loop_min_score` 를 넘으면 2D 자세 그래프 (keyframe + 묶음) 를 풀어 묶음들을 새 자세로 다시 겹치고 3D 점을 그 keyframe 과 함께 옮긴다 (따로 도는 스레드) |
 | `submap_length` | double | `1.0` | ≥ 0 | 묶음 (submap) 하나의 길이 (m). keyframe 을 시간 순으로 묶어 묶음마다 자기 격자를 두고, 지도는 묶음들을 그 자세로 겹친 것 (층). loop 를 닫으면 묶음 통째로 옮긴다. 0 = keyframe 마다 마디 (RTAB-Map 식). 시뮬 비교: 1 m 가 가장 고르다 (0: 느리고 39 cm 실패 한 번 · 2 m: 작은 방에서 loop 를 늦게 닫는다) |
 | `loop_min_score` | double | `0.65` | (0, 1) | loop 매칭이 넘어야 하는 점수. 풀고 나서도 어긋난 loop (0.15 m 또는 5° 넘게) 는 버린다 |
 | `loop_search_radius` | double | `1.0` | > 0 | 옛 keyframe 에 이만큼 (m, 지금 추정 자세로) 가까워야 loop 를 찾아본다 |
@@ -255,11 +255,12 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 
 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 가 모드를 대신 바꿔 준다(`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). 직접 바꾸려면 `cartographer_node/set_parameters` 로 `mode` 를 바꾼다.
 
-상태: `mode()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`.
+상태: `mode()`, `slam_status()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_closures()`(이번 지도에서 닫은 loop 수).
 
 ## ROS 2 와 다른 점
 
-- loop closure(전역 최적화, submap)가 없다. 지도는 grid 하나이고 실시간 correlative scan matching 만 한다. 넓은 곳에서 오래 달리면 지도가 휠 수 있다.
+- loop closure 는 cartographer 보다 작다. keyframe 과 submap(`submap_length`)이 2D pose graph 를 이루고, 배경 스레드에서 작은 Gauss-Newton 최적화기(`src/pose_graph.cpp`)로 푼다. loop 후보는 지금 추정 자세 둘레(±0.6 m, ±20°)에서만 찾으므로, 쌓인 오차가 그보다 큰 loop 는 찾지 못한다. 전체 지도를 대상으로 한 전역 탐색은 없다. 넓은 곳에서 오래 달리면 loop 가 닫히지 않는 동안 지도가 휠 수 있다.
+- cartographer_ros 에 없는 것: scan 과 함께(또는 단독으로) 매칭하는 깊이 카메라 점 구름, landmark 를 쓰는 카메라 시각 주행거리계, 3D 지도, `wall_yaw_lock`.
 - 설정은 Lua 파일이 아니라 node parameter 다. 일부 parameter 이름(`translation_delta_cost_weight`, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`)은 cartographer 와 뜻이 같다.
 - localization 모드는 node 하나 안에서 `mode` parameter 로 바꾼다(cartographer 는 pure localization 설정과 별도 launch 를 쓴다).
 - **`initialpose` 의 covariance 가 탐색 창을 정한다**(cartographer_ros 에는 없는 동작).
@@ -285,4 +286,6 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 - [`src/nodes/cartographer_node.cpp`](src/nodes/cartographer_node.cpp)
 - [`include/srf_cartographer/scan_matcher.hpp`](include/srf_cartographer/scan_matcher.hpp)
 - [`include/srf_cartographer/probability_grid.hpp`](include/srf_cartographer/probability_grid.hpp)
+- [`include/srf_cartographer/pose_graph.hpp`](include/srf_cartographer/pose_graph.hpp) · [`src/pose_graph.cpp`](src/pose_graph.cpp) (loop closure)
+- [`include/srf_cartographer/visual_odometry.hpp`](include/srf_cartographer/visual_odometry.hpp) · [`src/visual_odometry.cpp`](src/visual_odometry.cpp)
 - 테스트: [`tests/test_cartographer.cpp`](tests/test_cartographer.cpp)

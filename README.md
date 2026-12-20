@@ -2,14 +2,14 @@ English · [한국어](README_KO.md)
 
 # srf-cartographer — 2D SLAM (mapping + localization)
 
-> **Summary**: Corrects the robot pose by fitting lidar scans to an occupancy grid (scan matching) and publishes the `map → odom` TF. In `mapping` mode it builds a new map and publishes it on the `map` topic; in `localization` mode it only corrects the pose against an existing map. A simplified port of cartographer_ros (2D).
+> **Summary**: Corrects the robot pose by fitting lidar scans to an occupancy grid (scan matching) and publishes the `map → odom` TF. A depth-camera point cloud (`points_topic`) and camera visual odometry (`visual_topic`) can be added as inputs. In `mapping` mode it builds a new map and publishes it on the `map` topic; in `localization` mode it only corrects the pose against an existing map. A simplified port of cartographer_ros (2D).
 
 
 Part of the [srf family](https://github.com/dooboostore-robotics/srf#the-srf-family): one static library, `srf_cartographer` (CMake target `srf_cartographer::srf_cartographer`), built on [srf-engine](https://github.com/dooboostore-robotics/srf-engine) and [srf-tf](https://github.com/dooboostore-robotics/srf-tf). Moved out of srf-engine (was `srf_engine/nodes/cartographer.hpp` · `srf_engine/cartographer/`, `srf_engine::nodes::Cartographer` · `srf_engine::cartographer::`). The node name, parameters, topics and TF are unchanged.
 
 ## Build
 
-Put srf-engine next to this repo (or pass `-DSRF_ENGINE_DIR=`; without either it is fetched from GitHub once):
+Put srf-engine and srf-tf next to this repo (or pass `-DSRF_ENGINE_DIR=` / `-DSRF_TF_DIR=`; without them they are fetched from GitHub once):
 
 ```bash
 git clone https://github.com/dooboostore-robotics/srf-engine.git
@@ -20,7 +20,7 @@ cmake --build build -j 4
 ctest --test-dir build --output-on-failure      # srf_cartographer_tests
 ```
 
-In your project, after srf-engine:
+In your project, after srf-engine and srf-tf:
 
 ```cmake
 add_subdirectory(../srf-cartographer srf_cartographer)
@@ -214,7 +214,7 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `min_score` | double | `0.55` | 0~1 | Matches below this are discarded |
 | `motion_filter_max_distance` | double | `0.05` | > 0 | Minimum movement before inserting into the map (m) |
 | `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | Minimum rotation before inserting into the map (rad) |
-| `loop_closure` | bool | `true` | | In `mapping`, keep each map insertion as a keyframe and close loops: when the robot comes back within `loop_search_radius` of a keyframe it left more than `loop_min_travel` ago, match recent points against the old submaps around it (±0.6 m, ±20°); if the score reaches `loop_min_score`, solve the 2D pose graph (keyframes + submaps), overlay the submaps again at their new poses and move the 3D points with their keyframes (on its own thread) |
+| `loop_closure` | bool | `true` | | In `mapping`, once 20 keyframes exist, keep each map insertion as a keyframe and close loops: when the robot comes back within `loop_search_radius` of a keyframe it left more than `loop_min_travel` ago, match recent points against the old submaps around it (±0.6 m, ±20°); if the score reaches `loop_min_score`, solve the 2D pose graph (keyframes + submaps), overlay the submaps again at their new poses and move the 3D points with their keyframes (on its own thread) |
 | `submap_length` | double | `1.0` | ≥ 0 | Length of one submap (m). Keyframes are grouped in time into submaps with their own grid; the map is the submaps overlaid at their poses, and loop closure moves whole submaps. 0 = one node per keyframe (RTAB-Map style). Sim comparison: 1 m was the most even (0: slower, one 39 cm failure; 2 m: closes loops late in a small room). |
 | `loop_min_score` | double | `0.65` | (0, 1) | Score a loop match needs. Loops that still disagree after solving (> 0.15 m or 5°) are dropped |
 | `loop_search_radius` | double | `1.0` | > 0 | How close (m, by the current estimate) to an old keyframe the robot must be to try a loop |
@@ -256,11 +256,12 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 
 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) switches modes for you (`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). To switch directly, change `mode` via `cartographer_node/set_parameters`.
 
-Status: `mode()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`.
+Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_closures()` (loops closed on the current map).
 
 ## Differences from ROS 2
 
-- No loop closure (global optimization, submaps). The map is a single grid with real-time correlative scan matching only. Driving long distances in large areas can bend the map.
+- Loop closure is smaller than cartographer's. Keyframes and submaps (`submap_length`) form a 2D pose graph, solved by a small Gauss-Newton optimizer on a background thread (`src/pose_graph.cpp`). Candidate loops are searched only around the current estimate (±0.6 m, ±20°), so a loop whose accumulated error is larger than that is not found; there is no global search over the whole map. Driving long distances in large areas can still bend the map when no loop closes.
+- Beyond cartographer_ros: a depth-camera point cloud matched with the scan (or alone), camera visual odometry with landmarks, a 3D surface map, and `wall_yaw_lock`.
 - Configuration is node parameters, not Lua files. Some parameter names (`translation_delta_cost_weight`, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`) mean the same as in cartographer.
 - Localization mode is switched within a single node via the `mode` parameter (cartographer uses a pure localization config and a separate launch).
 - **The `initialpose` covariance sets the search window** (not something cartographer_ros does).
@@ -286,4 +287,6 @@ Status: `mode()`, `scans()` (number of accepted scans), `rejected()`, `localized
 - [`src/nodes/cartographer_node.cpp`](src/nodes/cartographer_node.cpp)
 - [`include/srf_cartographer/scan_matcher.hpp`](include/srf_cartographer/scan_matcher.hpp)
 - [`include/srf_cartographer/probability_grid.hpp`](include/srf_cartographer/probability_grid.hpp)
+- [`include/srf_cartographer/pose_graph.hpp`](include/srf_cartographer/pose_graph.hpp) · [`src/pose_graph.cpp`](src/pose_graph.cpp) (loop closure)
+- [`include/srf_cartographer/visual_odometry.hpp`](include/srf_cartographer/visual_odometry.hpp) · [`src/visual_odometry.cpp`](src/visual_odometry.cpp)
 - Tests: [`tests/test_cartographer.cpp`](tests/test_cartographer.cpp)
