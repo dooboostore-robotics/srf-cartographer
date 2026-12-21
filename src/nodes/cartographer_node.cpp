@@ -109,6 +109,8 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   num_matching_points_ = declare_parameter("num_matching_points", 60,
                                            [](const std::int64_t& value) { return value > 0; });
   odom_static_ = declare_parameter<bool>("odom_static", false);
+  // 서 있어도 이 초마다 한 번 지도에 다시 맞춘다 (좁은 창이라 싸다 · 처음 위치가 조금 틀렸으면 서서도 고쳐진다). 0 = 움직일 때만
+  stationary_match_period_ = declare_parameter<double>("stationary_match_period", 4.0, [](const double& v) { return v >= 0.0; });
   match_every_ = declare_parameter("match_every", 1, [](const std::int64_t& value) { return value >= 1; });
   tf_smoothing_ = declare_parameter<double>("tf_smoothing", 0.0,
                                             [](const double& value) { return value >= 0.0 && value < 1.0; });
@@ -187,7 +189,8 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   subscribe<msgs::OccupancyGrid>(
       "map", [this](const msgs::OccupancyGrid& map) { on_map(map); }, QOS_LATCHED);
   subscribe<msgs::PoseWithCovarianceStamped>(
-      "initialpose", [this](const msgs::PoseWithCovarianceStamped& message) { on_initial_pose(message); });
+      "initialpose", [this](const msgs::PoseWithCovarianceStamped& message) { on_initial_pose(message); }, QOS_DEFAULT,
+      srf_engine::CallbackGroup::Reentrant);  // 스캔 · 점구름이 밀려 있으면 같은 strand 의 initialpose 차례가 안 온다 (넓은 탐색 한 번에 수 초) — 따로 돈다, mutex_ 로 지킨다
   map_timer_ = create_timer(map_publish_period_sec_.value(), [this] { publish_map(); });
   tf_timer_ = create_timer(tf_publish_period_sec_.value(), [this] { publish_tf(); });
   mode_ = declare_parameter<std::string>(
@@ -607,7 +610,8 @@ void CartographerNode::update(double stamp, const std::string& frame, const Scan
     if (!odom_static_.value() && (mode == "localization" || mode == "mapping") && localized_ && has_last_match_ && !relocalize_ &&
         std::hypot(sensor_in_odom[0] - last_match_odom_[0], sensor_in_odom[1] - last_match_odom_[1]) <
             kMatchMinLinear &&
-        std::abs(wrap_angle(sensor_in_odom[2] - last_match_odom_[2])) < kMatchMinAngular) {
+        std::abs(wrap_angle(sensor_in_odom[2] - last_match_odom_[2])) < kMatchMinAngular &&
+        (stationary_match_period_.value() <= 0.0 || stamp - last_match_stamp_ < stationary_match_period_.value())) {
       return;  // 서 있는 동안은 지난 보정을 그대로 쓴다 (매핑도 지도가 안 변한다: CPU/거절 방지)
     }
     if (std::abs(stamp - cloud_stamp_) < kPointsMaxAge) {
@@ -632,6 +636,7 @@ void CartographerNode::update(double stamp, const std::string& frame, const Scan
     }
     no_wall_frames_ = 0;
     last_match_odom_ = sensor_in_odom;
+    last_match_stamp_ = stamp;
     has_last_match_ = true;
   }
 
