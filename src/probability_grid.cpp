@@ -50,24 +50,29 @@ void ProbabilityGrid::insert(std::pair<double, double> sensor, const std::vector
 
 void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor,
                                     const std::vector<std::pair<double, double>>& floor) {
+  insert_points(hits, std::vector<std::optional<std::pair<double, double>>>(hits.size(), sensor), floor,
+                std::vector<std::optional<std::pair<double, double>>>(floor.size(), sensor));
+}
+
+void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>& hits, const std::vector<std::optional<std::pair<double, double>>>& hit_sensors,
+                                    const std::vector<std::pair<double, double>>& floor, const std::vector<std::optional<std::pair<double, double>>>& floor_sensors) {
   std::unordered_set<std::uint64_t> ends;
   std::unordered_set<std::uint64_t> misses;
   std::unordered_set<std::uint64_t> bare;  // 바닥이 보인 칸
-  for (const auto& hit : hits) {
-    const auto end = cell(hit.first, hit.second);
+  for (std::size_t i = 0; i < hits.size(); ++i) {
+    const auto end = cell(hits[i].first, hits[i].second);
     ends.insert(key(end.first, end.second));
-    if (sensor) {
-      const auto start = cell(sensor->first, sensor->second);
+    if (i < hit_sensors.size() && hit_sensors[i]) {
+      const auto start = cell(hit_sensors[i]->first, hit_sensors[i]->second);
       add_line(start.first, start.second, end.first, end.second, misses);
     }
   }
-  if (sensor) {
-    const auto start = cell(sensor->first, sensor->second);
-    for (const auto& seen : floor) {  // 바닥이 보인 곳: 거기까지 · 그 칸도 비었다
-      const auto end = cell(seen.first, seen.second);
-      add_line(start.first, start.second, end.first, end.second, misses);
-      bare.insert(key(end.first, end.second));
-    }
+  for (std::size_t i = 0; i < floor.size(); ++i) {  // 바닥이 보인 곳: 그 센서에서 거기까지 · 그 칸도 비었다 (센서가 없는 바닥 점은 안 쓴다)
+    if (i >= floor_sensors.size() || !floor_sensors[i]) continue;
+    const auto start = cell(floor_sensors[i]->first, floor_sensors[i]->second);
+    const auto end = cell(floor[i].first, floor[i].second);
+    add_line(start.first, start.second, end.first, end.second, misses);
+    bare.insert(key(end.first, end.second));
   }
   for (const std::uint64_t key_value : misses) {  // 광선이 지나간 칸: 넣은 칸 (held_) 은 안 깎는다 — 광선이 낮은 물체 위로 지나갔을 수 있다
     if (ends.find(key_value) == ends.end() && bare.find(key_value) == bare.end() && held_.find(key_value) == held_.end()) add_key(key_value, kMiss);

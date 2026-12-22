@@ -1,22 +1,40 @@
 #include <thread>
 #include "srf_tf/tf_topics.hpp"
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <algorithm>
+#include <array>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <numbers>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include "srf_cartographer/hole_filling.hpp"
+#include "srf_cartographer/keyframe.hpp"
+#include "srf_cartographer/map_mesh.hpp"
 #include "srf_cartographer/nodes/cartographer_node.hpp"
+#include "srf_cartographer/place_recognition.hpp"
+#include "srf_cartographer/plugins/loop_closers.hpp"
+#include "srf_cartographer/plugins/matchers.hpp"
+#include "srf_cartographer/plugins/refiners.hpp"
+#include "srf_cartographer/plugins/samplers.hpp"
+#include "srf_cartographer/plugins/submaps.hpp"
 #include "srf_cartographer/pose_graph.hpp"
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
 #include "srf_cartographer/visual_odometry.hpp"
 #include "srf_engine/cloud_io.hpp"
 #include "srf_engine/context.hpp"
+#include "srf_engine/keyframe_cloud_io.hpp"
+#include "srf_engine/math.hpp"
 #include "srf_engine/node.hpp"
+#include "srf_engine/time/time.hpp"
 
 #include "test_framework.hpp"
 
@@ -164,6 +182,25 @@ SRF_TEST(wall_direction_reads_the_room_axis_from_one_wall_piece) {
   CHECK(!srf_cartographer::wall_direction(blob).has_value());
 }
 
+SRF_TEST(edge_sampler_takes_corners_first) {
+  // L 자 벽 (가로 2 m · 세로 2 m, 2 cm 간격) — 고르게만이면 모서리 (0,0) 둘레 점이 거의 안 뽑히고, EdgeSampler 는 먼저 뽑는다
+  srf_cartographer::ScanPoints wall;
+  for (int i = 0; i <= 100; ++i) wall.emplace_back(0.02 * i, 0.0);
+  for (int i = 1; i <= 100; ++i) wall.emplace_back(0.0, 0.02 * i);
+  const auto near_corner = [](const srf_cartographer::ScanPoints& points) {
+    std::size_t n = 0;
+    for (const auto& [x, y] : points) n += std::hypot(x, y) < 0.1;
+    return n;
+  };
+  srf_cartographer::ScanPoints uniform, edges;
+  srf_cartographer::UniformSampler{}.sample(wall, 20, uniform);
+  srf_cartographer::sample_edges(wall, 20, 0.5, edges);
+  CHECK(uniform.size() >= 20U && uniform.size() <= 22U);
+  CHECK(edges.size() >= 20U && edges.size() <= 22U);
+  CHECK(near_corner(uniform) <= 2U);
+  CHECK(near_corner(edges) >= 5U);
+}
+
 SRF_TEST(project_raises_the_floor_with_distance) {
   // 카메라 (원점, 높이 0.3) 가 2 m 앞의 8 cm 뜬 바닥과 30 cm 벽, 0.5 m 앞의 8 cm 문턱을 본다 — 먼 바닥만 빠진다 (1 m 마다 0.05)
   const auto cloud = srf_engine::make_cloud({{2.0F, 0.0F, -0.22F}, {2.0F, 0.2F, 0.0F}, {0.5F, 0.0F, -0.22F}}, {}, "camera", 0.0);
@@ -182,6 +219,12 @@ SRF_TEST(project_drops_points_beyond_the_max_range) {
   CHECK_EQ(1U, srf_cartographer::project(cloud, odom_from_camera, 0.05, 0.5, 0.05, 0.0, &floor, 0.0, {}, &surface, 3.0).size());
   CHECK(floor.empty());
   CHECK_EQ(1U, surface.points.size());
+}
+
+SRF_TEST(nearest_per_direction_marks_the_front_outline_of_each_sensor) {
+  // 센서 0 (원점) 앞의 책상 윗면 1 · 1.5 · 2 m, 옆 방향의 벽 하나 · 센서 1 (x = 3) 이 같은 책상을 뒤에서
+  const srf_cartographer::ScanPoints points{{2.0, 0.0}, {1.0, 0.0}, {1.5, 0.0}, {0.01, 4.0}, {1.0, 0.0}, {2.0, 0.0}};
+  CHECK((srf_cartographer::nearest_per_direction(points, {0, 0, 0, 0, 1, 1}, {{0.0, 0.0, 1.0}, {3.0, 0.0, 1.0}}, 0.05) == std::vector<std::uint8_t>{0, 1, 0, 1, 0, 1}));
 }
 
 SRF_TEST(probability_grid_cloud_rays_free_the_floor_and_erase_their_own_noise) {
@@ -309,6 +352,23 @@ SRF_TEST(visual_odometry_finds_the_turn_and_the_step_between_two_views) {
   }
 }
 
+SRF_TEST(visual_frame_ignores_points_without_colour) {  // rgb 0 = 색 영상 밖의 점: 있으나 없으나 같은 특징점
+  srf_engine::msgs::Transform base_from_cloud;
+  const auto cloud = textured_room_cloud({0.0, 0.0, 0.0}, base_from_cloud, 0.01);
+  std::vector<std::array<float, 3>> points, inner;
+  std::vector<std::array<std::uint8_t, 3>> colors, inner_colors;
+  CHECK(srf_engine::read_cloud(cloud, points, colors));
+  for (std::size_t i = 0; i < points.size(); ++i) {
+    if (std::abs(points[i][0] / points[i][2]) < 0.6f && std::abs(points[i][1] / points[i][2]) < 0.4f) inner.push_back(points[i]), inner_colors.push_back(colors[i]);
+    else colors[i] = {0, 0, 0};
+  }
+  const auto all = srf_cartographer::visual_frame(srf_engine::make_cloud(points, colors, "camera", 0.0), base_from_cloud, {}, {6, 4, 0});
+  const auto colored = srf_cartographer::visual_frame(srf_engine::make_cloud(inner, inner_colors, "camera", 0.0), base_from_cloud, {}, {6, 4, 0});
+  CHECK(colored.features.size() > 40);
+  CHECK(all.features.size() == colored.features.size());
+  for (std::size_t i = 0; i < std::min(all.features.size(), colored.features.size()); ++i) CHECK(all.features[i].at == colored.features[i].at && all.features[i].code == colored.features[i].code);
+}
+
 SRF_TEST(observable_correction_drops_the_slide_along_a_single_wall) {
   using srf_cartographer::Pose2;
   srf_cartographer::ScanPoints wall, corner;  // 센서 좌표: 앞 1 m 에 가로로 놓인 벽 (y 방향으로 길다)
@@ -434,6 +494,207 @@ SRF_TEST(localization_retries_the_wide_match_while_standing_still) {
   CHECK_NEAR(0.1, cartographer.map_to_odom()[1], 0.03);
 }
 
+// 기본 플러그인은 갈아끼우기 전의 계산과 똑같다 (고르게 고르기 · 상관 매칭)
+SRF_TEST(default_plugins_match_the_old_code) {
+  srf_cartographer::ScanPoints points;
+  for (int i = 0; i < 437; ++i) points.emplace_back(std::cos(i * 0.1) * (1.0 + 0.001 * i), std::sin(i * 0.1) * 2.0);
+  for (const std::size_t wanted : {1U, 7U, 60U, 436U, 437U, 1000U}) {
+    srf_cartographer::ScanPoints old, now;
+    const std::size_t step = std::max<std::size_t>(1, points.size() / wanted);  // 옛 sample()
+    for (std::size_t index = 0; index < points.size(); index += step) old.push_back(points[index]);
+    srf_cartographer::UniformSampler{}.sample(points, wanted, now);
+    CHECK(old == now);
+  }
+  srf_engine::Context context;
+  srf_engine::Node node(context, "matcher_host", {{"m.translation_delta_cost_weight", 3.0}, {"m.rotation_delta_cost_weight", 2.0}});
+  srf_cartographer::CorrelativeScanMatcher matcher;
+  matcher.configure(node, "m");
+  srf_cartographer::ProbabilityGrid grid(0.05);
+  grid.insert({0.0, 0.0}, points);
+  const srf_cartographer::Pose2 guess{0.03, -0.02, 0.04};
+  const auto [old_pose, old_score] = srf_cartographer::match(grid, points, guess, 0.1, 0.1, 3.0, 2.0);
+  const auto [new_pose, new_score] = matcher.match({&grid}, {points}, guess, 0.1, 0.1, srf_cartographer::Search::Tracking);
+  CHECK(old_pose == new_pose);
+  CHECK(old_score == new_score);
+}
+
+// GPU (OpenCL) 상관 매칭 = cpu 와 같은 자세 · 점수 — 보통 창 (0.1 m · 0.1 rad, 두 층) 과 넓은 창 (2 m · π, 다시 찾기). GPU 가 없으면 건너뛴다
+//   20 × 20 m 비대칭 방 (돌려도 안 겹친다) · 점 500 개쯤. 걸린 시간 (ms) 을 찍는다
+SRF_TEST(gpu_matcher_matches_cpu) {
+  srf_engine::Context context;
+  srf_engine::Node node(context, "gpu_matcher_host", {{"m.translation_delta_cost_weight", 1.0}, {"m.rotation_delta_cost_weight", 0.5}});
+  srf_cartographer::CorrelativeScanMatcher matcher, relocalizer;  // 보통 (delta cost 있음) · 다시 찾기 (delta cost 없음 — 넓게 뒤질 때)
+  matcher.configure(node, "m");
+  relocalizer.configure(node, "w");
+  const auto kWide = srf_cartographer::Search::Relocalization;  // GPU 는 다시 찾기 장치 (relocalization_device = auto)
+  std::printf("  matcher device: %s\n", matcher.device(kWide).c_str());
+  if (matcher.device(kWide) == "cpu") return;  // GPU 없음
+  std::vector<std::pair<double, double>> walls;
+  const auto segment = [&](double x0, double y0, double x1, double y1) {
+    const int steps = static_cast<int>(std::hypot(x1 - x0, y1 - y0) / 0.05);
+    for (int s = 0; s <= steps; ++s) walls.emplace_back(x0 + (x1 - x0) * s / steps, y0 + (y1 - y0) * s / steps);
+  };
+  segment(0, 0, 20, 0), segment(20, 0, 20, 20), segment(20, 20, 0, 20), segment(0, 20, 0, 0);  // 바깥
+  segment(4, 3, 4, 9), segment(4, 9, 9, 9), segment(13, 2, 13, 6.5), segment(15, 12, 18, 15);  // ㄱ 자 벽 · 짧은 벽 · 비스듬한 벽
+  segment(6, 14, 8, 14), segment(8, 14, 8, 17.5), segment(2.5, 12, 3.5, 12), segment(10.5, 10.5, 11, 11.5);  // 기둥 · 조각들
+  ProbabilityGrid grid(0.05);
+  for (int k = 0; k < 3; ++k) grid.insert({10.0, 10.0}, walls);
+  const auto scan_from = [&](const Pose2& sensor, double range) {
+    ScanPoints all, points;
+    for (const auto& [wx, wy] : walls) {
+      const double dx = wx - sensor[0], dy = wy - sensor[1], c = std::cos(sensor[2]), s = std::sin(sensor[2]);
+      if (std::hypot(dx, dy) < range) all.emplace_back(c * dx + s * dy, -s * dx + c * dy);
+    }
+    const std::size_t step = std::max<std::size_t>(1, all.size() / 500);
+    for (std::size_t i = 0; i < all.size(); i += step) points.push_back(all[i]);
+    return points;
+  };
+  const auto ms_since = [](std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
+  const auto compare = [&](const char* name, const srf_cartographer::CorrelativeScanMatcher& gpu_matcher, double wt, double wr,
+                           const std::vector<const ProbabilityGrid*>& grids, const std::vector<ScanPoints>& layers, const Pose2& guess, double linear,
+                           double angular, int repeat) {
+    auto start = std::chrono::steady_clock::now();
+    std::pair<Pose2, double> cpu, gpu;
+    for (int r = 0; r < repeat; ++r) cpu = srf_cartographer::match_layers(grids, layers, guess, linear, angular, wt, wr);
+    const double cpu_ms = ms_since(start) / repeat;
+    gpu = gpu_matcher.match(grids, layers, guess, linear, angular, kWide);  // 첫 번은 데우기
+    start = std::chrono::steady_clock::now();
+    for (int r = 0; r < repeat; ++r) gpu = gpu_matcher.match(grids, layers, guess, linear, angular, kWide);
+    const double gpu_ms = ms_since(start) / repeat;
+    std::size_t total = 0;
+    for (const auto& layer : layers) total += layer.size();
+    std::printf("  %s (%zu 점): cpu %.2f ms · gpu %.2f ms — cpu (%.4f, %.4f, %.4f) %.6f · gpu (%.4f, %.4f, %.4f) %.6f\n", name, total, cpu_ms, gpu_ms,
+                cpu.first[0], cpu.first[1], cpu.first[2], cpu.second, gpu.first[0], gpu.first[1], gpu.first[2], gpu.second);
+    CHECK_NEAR(cpu.first[0], gpu.first[0], 1e-3);
+    CHECK_NEAR(cpu.first[1], gpu.first[1], 1e-3);
+    CHECK_NEAR(0.0, srf_cartographer::wrap_angle(cpu.first[2] - gpu.first[2]), 1e-3);
+    CHECK_NEAR(cpu.second, gpu.second, 1e-4);
+    return cpu;
+  };
+  const Pose2 truth{7.3, 11.2, 0.4};
+  const auto scan = scan_from(truth, 8.0);
+  ProbabilityGrid upper(0.05);  // 두 층: 위 층은 바깥 벽만
+  std::vector<std::pair<double, double>> outer(walls.begin(), walls.begin() + 1604);
+  for (int k = 0; k < 3; ++k) upper.insert({10.0, 10.0}, outer);
+  ScanPoints upper_scan;
+  for (std::size_t i = 0; i < scan.size(); i += 3) upper_scan.push_back(scan[i]);
+  compare("보통 창 0.1 m · 0.1 rad · 두 층", matcher, 1.0, 0.5, {&grid, &upper}, {scan, upper_scan}, {7.36, 11.17, 0.45}, 0.1, 0.1, 5);
+  ScanPoints few;  // 기본 num_matching_points (60) 쯤
+  for (std::size_t i = 0; i < scan.size(); i += scan.size() / 60) few.push_back(scan[i]);
+  compare("보통 창 0.1 m · 0.1 rad · 점 60", matcher, 1.0, 0.5, {&grid}, {few}, {7.36, 11.17, 0.45}, 0.1, 0.1, 20);
+  const auto wide = compare("넓은 창 2 m · π", relocalizer, 0.0, 0.0, {&grid}, {scan}, {8.5, 10.4, 0.4 + 2.0}, 2.0, std::numbers::pi, 1);
+  CHECK_NEAR(truth[0], wide.first[0], 0.04);  // 넓게 뒤져 제자리를 찾았다 (칸 반쯤 — 벽 칸 가운데 쪽으로)
+  CHECK_NEAR(truth[1], wide.first[1], 0.04);
+  CHECK_NEAR(0.0, srf_cartographer::wrap_angle(truth[2] - wide.first[2]), 0.01);
+}
+
+// LayeredGridSubmap: 경계로 높이 구간을 자른다 (구간 밖 경계는 버린다) · 한 층은 구간 그대로
+SRF_TEST(submap_layers_split_the_height_band) {
+  srf_engine::Context context;
+  srf_engine::Node node(context, "layers_host", {{"s.boundaries", std::vector<double>{0.1, 0.6, 1.2, 3.0}}});
+  srf_cartographer::LayeredGridSubmap layered;
+  layered.configure(node, "s");
+  const auto bands = layered.layers(0.15, 2.0);
+  CHECK(bands.size() == 3U);
+  CHECK_NEAR(0.15, bands[0].first, 1e-12);
+  CHECK_NEAR(0.6, bands[0].second, 1e-12);
+  CHECK_NEAR(1.2, bands[2].first, 1e-12);
+  CHECK_NEAR(2.0, bands[2].second, 1e-12);
+  CHECK(srf_cartographer::ProbabilityGridSubmap{}.layers(0.15, 2.0).size() == 1U);
+  // 층마다 점이 제 격자에만 맞는다: 아래 층 벽 (x = 1) 과 위 층 벽 (x = 2) — 섞어 한 격자에 맞추면 두 벽 다 반쯤만 맞는다
+  srf_cartographer::ProbabilityGrid low(0.05), high(0.05);
+  srf_cartographer::ScanPoints low_wall, high_wall;
+  for (int i = -20; i <= 20; ++i) low_wall.emplace_back(1.0, 0.05 * i), high_wall.emplace_back(2.0, 0.05 * i);
+  for (int k = 0; k < 5; ++k) low.insert({0.0, 0.0}, low_wall), high.insert({0.0, 0.0}, high_wall);
+  const auto [pose, score] = srf_cartographer::match_layers({&low, &high}, {low_wall, high_wall}, {0.03, 0.0, 0.0}, 0.1, 0.05);
+  CHECK(score > 0.8);
+  CHECK(std::abs(pose[0] - 0.025) < 0.01);  // 벽 칸 가운데 (1.025 · 2.025) 쪽으로
+  const auto swapped = srf_cartographer::match_layers({&high, &low}, {low_wall, high_wall}, {0.03, 0.0, 0.0}, 0.1, 0.05);
+  CHECK(swapped.second < 0.6);  // 층을 바꿔 맞추면 안 맞는다
+}
+
+// 점 ↔ 선: 격자 칸 (5 cm) 보다 잘게 — 방 모서리 (두 벽) 를 1.7 cm · 0.8° 어긋난 자세에서 다듬으면 제자리로. 한 벽 (복도) 이면 벽 쪽만 고친다
+SRF_TEST(point_to_line_refiner_pulls_onto_walls) {
+  srf_cartographer::ProbabilityGrid grid(0.05);
+  srf_cartographer::ScanPoints corner;
+  for (int i = 0; i <= 60; ++i) corner.emplace_back(2.0, -1.5 + 0.05 * i), corner.emplace_back(-1.0 + 0.05 * i, 1.5);
+  for (int k = 0; k < 5; ++k) grid.insert({0.0, 0.0}, corner);
+  // 벽 칸 가운데 (2.025 · 1.525) 에 놓인 점을 센서 좌표로
+  srf_cartographer::ScanPoints seen;
+  for (int i = 0; i <= 60; ++i) seen.emplace_back(2.025, -1.475 + 0.05 * i), seen.emplace_back(-0.975 + 0.05 * i, 1.525);
+  const srf_cartographer::Pose2 off{0.012, -0.012, 0.014};
+  const auto fixed = srf_cartographer::refine_point_to_line({&grid}, {seen}, off, 0.15, 8, 0.1);
+  CHECK(std::hypot(fixed[0], fixed[1]) < 0.004);
+  CHECK(std::abs(fixed[2]) < 0.003);
+  srf_cartographer::ScanPoints wall(seen.begin(), seen.begin() + 0);
+  for (int i = 0; i <= 60; ++i) wall.emplace_back(2.025, -1.475 + 0.05 * i);
+  const auto slid = srf_cartographer::refine_point_to_line({&grid}, {wall}, {0.012, 0.03, 0.0}, 0.15, 8, 0.1);
+  CHECK(std::abs(slid[0]) < 0.004);      // 벽에 수직은 고친다
+  CHECK(std::abs(slid[1] - 0.03) < 0.01);  // 벽을 따라서는 모른다 — start 쪽에 남는다
+}
+
+// 점 ↔ 면: 방 (네 벽, 높이 0 ~ 2 m) 을 지도로 쌓고 1.5 cm · 1° 어긋난 자세에서 다듬으면 제자리로. 바닥은 면으로 안 친다
+SRF_TEST(point_to_plane_refiner_pulls_onto_vertical_surfaces) {
+  srf_cartographer::SurfacePoints room;
+  for (double z = 0.0; z <= 2.0; z += 0.03) {
+    for (double t = -2.0; t <= 2.0; t += 0.03) {
+      room.points.push_back({2.5F, static_cast<float>(t), static_cast<float>(z)});
+      room.points.push_back({-2.5F, static_cast<float>(t), static_cast<float>(z)});
+      room.points.push_back({static_cast<float>(t), 2.2F, static_cast<float>(z)});
+      room.points.push_back({static_cast<float>(t) * 0.5F, -2.2F, static_cast<float>(z)});
+    }
+  }
+  for (double x = -2.0; x <= 2.0; x += 0.05)
+    for (double y = -2.0; y <= 2.0; y += 0.05) room.points.push_back({static_cast<float>(x), static_cast<float>(y), 0.0F});
+  CHECK(srf_cartographer::vertical_surfaces(room, 0.05).size() > 1000U);
+  srf_engine::Context context;
+  srf_engine::Node node(context, "plane_host");
+  srf_cartographer::PointToPlaneRefiner plane;
+  plane.configure(node, "r");
+  const auto planes = srf_cartographer::vertical_surfaces(room, 0.05);
+  plane.observe(planes, {0.0, 0.0, 0.0});
+  const std::vector<const srf_cartographer::ProbabilityGrid*> grids;
+  const std::vector<srf_cartographer::ScanPoints> layers;
+  const auto fixed = plane.refine({grids, layers, &planes}, {0.015, -0.01, 0.017});
+  CHECK(std::hypot(fixed[0], fixed[1]) < 0.005);
+  CHECK(std::abs(fixed[2]) < 0.004);
+}
+
+// 플러그인 목록 · 바꾸기는 서비스 (list_plugins · set_plugin). 없는 이름 · 자리는 거절
+SRF_TEST(plugins_are_listed_and_switched_by_service) {
+  srf_engine::Context context;
+  srf_cartographer::CartographerNode cartographer(context, "cartographer");
+  srf_engine::Node client(context, "plugins_client");
+  const auto list = [&] { return client.call_service<srf_engine::msgs::String, srf_engine::msgs::String>("cartographer/list_plugins", {}).data; };
+  const auto set = [&](const std::string& request) {
+    return client.call_service<srf_engine::msgs::String, srf_engine::msgs::String>("cartographer/set_plugin", srf_engine::msgs::String{request}).data;
+  };
+  for (const char* old : {"cartographer/list_algorithms", "cartographer/set_algorithm"}) CHECK(!context.services().has_service(old));  // 옛 이름은 없다
+  const std::string before = list();
+  CHECK(before.find("\"sampler\":{\"current\":\"srf_cartographer::UniformSampler\"") != std::string::npos);
+  CHECK(before.find("srf_cartographer::EdgeSampler") != std::string::npos);
+  CHECK(before.find("srf_cartographer::NoLoopCloser") != std::string::npos);
+  CHECK(before.find("srf_cartographer::ScanContextLoopCloser") != std::string::npos);
+  CHECK(before.find("srf_cartographer::MapClosuresLoopCloser") != std::string::npos);
+  CHECK(set("loop=srf_cartographer::ScanContextLoopCloser") == "{\"ok\":true}");
+  CHECK(set("loop=srf_cartographer::MapClosuresLoopCloser") == "{\"ok\":true}");
+  CHECK(before.find("\"submap\":{\"current\":\"srf_cartographer::ProbabilityGridSubmap\"") != std::string::npos);
+  CHECK(set("submap=srf_cartographer::LayeredGridSubmap") == "{\"ok\":true}");
+  CHECK(list().find("\"submap\":{\"current\":\"srf_cartographer::LayeredGridSubmap\"") != std::string::npos);
+  CHECK(cartographer.mode() == "mapping");  // 층을 바꾸면 같은 mode 로 새 지도
+  CHECK(list().find("\"refiner\":{\"current\":[]") != std::string::npos);
+  CHECK(set("refiner=srf_cartographer::PointToLineRefiner,srf_cartographer::PointToPlaneRefiner") == "{\"ok\":true}");
+  CHECK(list().find("\"current\":[\"srf_cartographer::PointToLineRefiner\",\"srf_cartographer::PointToPlaneRefiner\"]") != std::string::npos);
+  CHECK(set("refiner=nope").find("\"ok\":false") != std::string::npos);
+  CHECK(set("sampler=srf_cartographer::EdgeSampler") == "{\"ok\":true}");
+  CHECK(list().find("\"sampler\":{\"current\":\"srf_cartographer::EdgeSampler\"") != std::string::npos);
+  CHECK(set("sampler=no::Such").find("\"ok\":false") != std::string::npos);
+  CHECK(set("nowhere=srf_cartographer::EdgeSampler").find("\"ok\":false") != std::string::npos);
+  CHECK(list().find("\"sampler\":{\"current\":\"srf_cartographer::EdgeSampler\"") != std::string::npos);
+}
+
 // SLAM 이 바퀴 미끄러짐을 고친 값 (map → odom) 은 위치 잡기로 바꿔도 남는다 — 버리면 로봇이 그만큼 튀어, 마지막 위치 근처만 찾는 첫 매칭이 못 붙는다
 SRF_TEST(switching_to_localization_keeps_the_correction) {
   namespace rcl = srf_engine::msgs::rcl_interfaces;
@@ -467,4 +728,961 @@ SRF_TEST(switching_to_localization_keeps_the_correction) {
   }
   CHECK_NEAR(0.4, cartographer.map_to_odom()[0], 1e-6);
   CHECK_NEAR(0.3, cartographer.map_to_odom()[1], 1e-6);
+}
+
+SRF_TEST(cartographer_waits_for_the_pose_of_the_cloud) {  // ICP 의 odom 은 구름보다 늦게 온다: 앞 장의 자세 (0 m) 로 그리면 벽이 1 m 안쪽에 선다
+  auto time = std::make_shared<srf_engine::SimulatedTimeSource>(100.0);
+  srf_engine::Context::Options options;
+  options.time_source = time;
+  srf_engine::Context context(options);
+  srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
+                                                                           {"transform_timeout", 1.0}, {"map_publish_period_sec", 0.1}});
+  srf_engine::Node client(context, "cartographer_client");
+  srf_tf::TransformBroadcaster broadcaster(client);
+  srf_engine::msgs::OccupancyGrid map;
+  std::mutex map_mutex;
+  auto subscription = context.topics().subscribe<srf_engine::msgs::OccupancyGrid>("map", [&](const srf_engine::msgs::OccupancyGrid& m) {
+    std::lock_guard<std::mutex> lock(map_mutex);
+    map = m;
+  });
+  const auto pose = [&](double stamp, double x) {
+    srf_engine::msgs::TransformStamped odom;
+    odom.header = srf_engine::msgs::Header{stamp, "odom"};
+    odom.child_frame_id = "base_footprint";
+    odom.transform.translation.x = x;
+    odom.transform.rotation.w = 1.0;
+    broadcaster.send_transform(odom);
+  };
+  const auto wall = [](double stamp, float y) {  // 앞 2 m 의 벽 한 조각
+    std::vector<std::array<float, 3>> points;
+    for (int i = 0; i < 20; ++i) points.push_back({2.0F, y + 0.025F * static_cast<float>(i), 0.3F});
+    return srf_engine::make_cloud(points, {}, "base_footprint", stamp);
+  };
+  pose(100.0, 0.0);
+  client.publish("points", wall(100.0, -1.5F));
+  time->set(101.0);
+  std::thread cloud([&] { client.publish("points", wall(101.0, 1.0F)); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  pose(101.0, 1.0);
+  cloud.join();
+  for (int i = 0; i < 20; ++i) time->advance(0.1), std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  std::lock_guard<std::mutex> lock(map_mutex);
+  double near = 0.0, count = 0.0;
+  for (std::size_t i = 0; i < map.data.size(); ++i) {
+    const double x = map.info.origin.position.x + (static_cast<double>(i % map.info.width) + 0.5) * map.info.resolution;
+    const double y = map.info.origin.position.y + (static_cast<double>(i / map.info.width) + 0.5) * map.info.resolution;
+    if (map.data[i] > 50 && y > 0.5) near += x, count += 1.0;
+  }
+  CHECK(count > 0.0);
+  if (count > 0.0) CHECK_NEAR(3.0, near / count, 0.15);
+}
+
+namespace {
+struct SlowCloser final : srf_cartographer::LoopCloser {  // 어느 keyframe 까지로 찾았는지 적고, 한 번에 20 ms 걸린다
+  explicit SlowCloser(std::shared_ptr<std::vector<std::size_t>> out) : seen(std::move(out)) {}
+  std::string description() const override { return "test"; }
+  bool needs_visual() const override { return true; }  // keyframe 마다 찾는다
+  std::optional<srf_cartographer::LoopClosure> find(const srf_cartographer::LoopInput& input) const override {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    seen->push_back(input.frames.size() - 1);
+    return std::nullopt;
+  }
+  std::shared_ptr<std::vector<std::size_t>> seen;  // loop 스레드만 쓴다 — attempts 가 다 찬 뒤 읽는다
+};
+}  // namespace
+
+SRF_TEST(cartographer_catches_up_with_the_loop_searches_it_is_behind_on) {  // 밀렸을 때 마지막 keyframe 만 보면 그 사이 지나친 자리의 loop 를 놓친다
+  auto time = std::make_shared<srf_engine::SimulatedTimeSource>(100.0);
+  srf_engine::Context::Options options;
+  options.time_source = time;
+  srf_engine::Context context(options);
+  const auto seen = std::make_shared<std::vector<std::size_t>>();
+  auto plugins = srf_cartographer::builtin_plugins();
+  plugins.loop_closers.add("slow", [seen] { return std::make_unique<SlowCloser>(seen); });
+  {
+    srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
+                                                                             {"loop.plugin", std::string("slow")}}, plugins);
+    srf_engine::Node client(context, "cartographer_client");
+    srf_tf::TransformBroadcaster broadcaster(client);
+    for (int i = 0; i < 40; ++i) {
+      const double stamp = 100.0 + 0.2 * i;
+      time->set(stamp);
+      srf_engine::msgs::TransformStamped odom;
+      odom.header = srf_engine::msgs::Header{stamp, "odom"};
+      odom.child_frame_id = "base_footprint";
+      odom.transform.translation.x = 0.2 * i;
+      odom.transform.rotation.w = 1.0;
+      broadcaster.send_transform(odom);
+      std::vector<std::array<float, 3>> points;
+      for (int p = 0; p < 40; ++p) points.push_back({static_cast<float>(10.0 - 0.2 * i), -1.0F + 0.05F * static_cast<float>(p), 0.3F});
+      client.publish("points", srf_engine::make_cloud(points, {}, "base_footprint", stamp));
+    }
+    CHECK_EQ(40U, cartographer.loop_stats().keyframes);
+    for (int i = 0; i < 200 && cartographer.loop_stats().waiting > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_EQ(0U, cartographer.loop_stats().dropped);
+  }  // loop 스레드까지 끝난다
+  CHECK_EQ(21U, seen->size());  // keyframe 20 장부터 하나도 안 건너뛰고: 19 – 39
+  for (std::size_t i = 0; i < seen->size(); ++i) CHECK_EQ(19 + i, (*seen)[i]);
+}
+
+namespace {
+struct ShiftCloser final : srf_cartographer::LoopCloser {  // keyframe 30 에서 한 번, 모든 자세를 옆으로 0.5 m 옮긴다
+  std::string description() const override { return "test"; }
+  bool needs_visual() const override { return true; }
+  std::optional<srf_cartographer::LoopClosure> find(const srf_cartographer::LoopInput& input) const override {
+    if (input.frames.size() != 31) return std::nullopt;
+    srf_cartographer::LoopClosure out;
+    for (const auto& pose : input.poses) out.optimized.push_back({pose[0], pose[1] + 0.5, pose[2]});
+    for (const auto& submap : input.submaps) out.optimized.push_back({submap.pose[0], submap.pose[1] + 0.5, submap.pose[2]});
+    return out;
+  }
+};
+}  // namespace
+
+SRF_TEST(cartographer_publishes_the_corrected_base_poses_when_a_loop_closes) {
+  for (const bool lidar : {false, true}) {  // 라이다의 keyframe 은 라이다 자세다: 그래도 base 자세를 낸다
+    auto time = std::make_shared<srf_engine::SimulatedTimeSource>(100.0);
+    srf_engine::Context::Options options;
+    options.time_source = time;
+    srf_engine::Context context(options);
+    auto plugins = srf_cartographer::builtin_plugins();
+    plugins.loop_closers.add("shift", [] { return std::make_unique<ShiftCloser>(); });
+    srf_engine::Node client(context, "cartographer_client");
+    std::vector<srf_engine::msgs::Path> paths;
+    auto sub = client.subscribe<srf_engine::msgs::Path>(srf_engine::MAP_PATH_TOPIC_NAME, [&](const srf_engine::msgs::Path& m) { paths.push_back(m); }, srf_engine::QOS_LATCHED);
+    srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"scan_topic", std::string(lidar ? "scan" : "")}, {"points_topic", std::string(lidar ? "" : "points")}, {"mode", std::string("mapping")},
+                                                                             {"loop.synchronous", true}, {"loop.plugin", std::string("shift")}}, plugins);
+    srf_tf::TransformBroadcaster broadcaster(client);
+    for (int i = 0; i < 35; ++i) {
+      const double stamp = 100.0 + 0.2 * i;
+      time->set(stamp);
+      srf_engine::msgs::TransformStamped odom, laser;
+      odom.header = srf_engine::msgs::Header{stamp, "odom"}, odom.child_frame_id = "base_footprint";
+      odom.transform.translation.x = 0.2 * i, odom.transform.rotation.w = 1.0;
+      laser.header = srf_engine::msgs::Header{stamp, "base_footprint"}, laser.child_frame_id = "laser";
+      laser.transform.translation.x = 0.3, laser.transform.rotation = srf_engine::math::from_yaw(M_PI);
+      broadcaster.send_transform({odom, laser});
+      if (lidar) {  // 앞의 벽 (x 10 m) 과 왼쪽 벽 (y 1 m) — 라이다는 뒤를 보고 달렸다
+        srf_engine::msgs::LaserScan scan;
+        scan.header = srf_engine::msgs::Header{stamp, "laser"};
+        scan.angle_min = -M_PI, scan.angle_increment = M_PI / 180.0, scan.range_min = 0.05, scan.range_max = 20.0;
+        for (int k = 0; k < 360; ++k) {
+          const double a = scan.angle_min + k * scan.angle_increment + M_PI, dx = std::cos(a), dy = std::sin(a);
+          scan.ranges.push_back(static_cast<float>(std::min(dx > 0.01 ? (9.7 - 0.2 * i) / dx : 1e9, dy > 0.01 ? 1.0 / dy : 1e9)));
+        }
+        client.publish("scan", scan);
+      } else {
+        std::vector<std::array<float, 3>> points;
+        for (int p = 0; p < 40; ++p) points.push_back({static_cast<float>(10.0 - 0.2 * i), -1.0F + 0.05F * static_cast<float>(p), 0.3F}), points.push_back({0.05F * static_cast<float>(p), 1.0F, 0.3F});
+        client.publish("points", srf_engine::make_cloud(points, {}, "base_footprint", stamp));
+      }
+    }
+    CHECK_EQ(1U, cartographer.loop_closures());
+    CHECK_EQ(2U, paths.size());  // 새 지도의 빈 것 하나, loop 하나
+    if (paths.size() != 2) continue;
+    CHECK(paths[0].poses.empty());
+    const auto& path = paths[1];
+    CHECK_EQ(31U, path.poses.size());
+    CHECK(path.header.stamp >= path.poses.back().header.stamp);
+    const auto map_to_odom = cartographer.map_to_odom();  // 처음 넓게 찾으며 몇 cm 옮겨 앉는다: 지금 고친 양과 견준다
+    CHECK(map_to_odom[1] > 0.2);
+    for (std::size_t i = 0; i < path.poses.size(); ++i) {
+      CHECK_NEAR(100.0 + 0.2 * static_cast<double>(i), path.poses[i].header.stamp, 1e-6);
+      if (i < 3) continue;  // 넓게 찾아 앉기 전
+      CHECK_NEAR(map_to_odom[0] + 0.2 * static_cast<double>(i), path.poses[i].pose.position.x, 0.15);
+      CHECK_NEAR(map_to_odom[1], path.poses[i].pose.position.y, 0.15);
+      CHECK_NEAR(0.0, srf_engine::math::yaw_of(path.poses[i].pose.orientation), 0.12);
+    }
+  }
+}
+
+SRF_TEST(project_and_insert_use_each_points_own_viewpoint) {  // 카메라 여럿을 합친 구름 (vp_*): 거리 · 빈 칸 광선은 그 점을 본 센서에서
+  // base 좌표: 앞 센서 (0.5, 0, 0.3) 가 앞 1 m 의 벽 점을, 뒤 센서 (−0.5, 0, 0.3) 가 뒤 1 m 의 벽 점과 바로 곁 (0.15 m) 의 점을 봤다
+  auto cloud = srf_engine::make_cloud({{1.5F, 0.0F, 0.3F}, {-1.5F, 0.0F, 0.3F}, {-0.35F, 0.0F, 0.3F}}, {}, "base", 0.0);
+  srf_engine::add_viewpoints(cloud, {{0.5F, 0.0F, 0.3F}, {-0.5F, 0.0F, 0.3F}, {-0.5F, 0.0F, 0.3F}});
+  srf_engine::msgs::Transform identity;
+  srf_cartographer::ProjectedViewpoints views;
+  const auto points = srf_cartographer::project(cloud, identity, 0.1, 1.0, 0.05, 0.0, nullptr, 0.2, {}, nullptr, 0.0, &views);
+  CHECK_EQ(2u, points.size());  // 곁의 점은 뒤 센서에서 0.15 m (min_range 0.2) — 원점에서는 0.35 m 라도 버린다
+  CHECK_EQ(2u, views.at.size());
+  CHECK(views.of_point.size() == 2 && views.of_point[0] == 0 && views.of_point[1] == 1);
+  CHECK_NEAR(-0.5, views.at[1][0], 1e-6);
+  ProbabilityGrid grid(0.05);
+  std::vector<std::optional<std::pair<double, double>>> sensors;
+  for (const auto o : views.of_point) sensors.emplace_back(std::pair(views.at[o][0], views.at[o][1]));
+  grid.insert_points(points, sensors, {}, {});
+  CHECK(grid.probability(1.025, 0.025) < 0.5);    // 앞 센서 → 앞 벽 사이는 비었다
+  CHECK(grid.probability(-1.025, 0.025) < 0.5);   // 뒤 센서 → 뒤 벽 사이도
+  CHECK(grid.probability(0.025, 0.025) == 0.5);   // 두 센서 사이 (몸) 는 어느 광선도 안 지났다 — 원점 하나로 그었으면 비었다
+}
+
+// ── 자리 알아보기 loop (Scan Context · MapClosures) ─────────────────────────────────────────────
+namespace place_test {
+
+struct Segment {
+  double x0, y0, x1, y1;
+};
+
+void add_box(std::vector<Segment>& world, double cx, double cy, double w, double h) {
+  const double x0 = cx - w / 2, x1 = cx + w / 2, y0 = cy - h / 2, y1 = cy + h / 2;
+  world.push_back({x0, y0, x1, y0}), world.push_back({x1, y0, x1, y1}), world.push_back({x1, y1, x0, y1}), world.push_back({x0, y1, x0, y0});
+}
+
+// 사무실 고리 복도: 바깥 14 × 10 m · 가운데 덩어리 8 × 4 m (폭 3 m 고리). 벽 곁의 책상 · 기둥 · 감실은 곳마다 다르다
+std::vector<Segment> office_loop() {
+  std::vector<Segment> world;
+  add_box(world, 7.0, 5.0, 14.0, 10.0);
+  add_box(world, 7.0, 5.0, 8.0, 4.0);
+  for (const auto& [x, y, w, h] : std::vector<std::array<double, 4>>{{4.5, 0.4, 1.0, 0.6}, {9.0, 0.3, 0.6, 0.5}, {13.6, 4.0, 0.6, 1.2}, {13.5, 8.0, 0.8, 0.6},
+                                                                     {10.0, 9.6, 1.5, 0.6}, {5.0, 9.5, 0.6, 0.8}, {2.2, 9.6, 0.8, 0.6}, {0.4, 6.0, 0.6, 1.4},
+                                                                     {0.3, 3.2, 0.5, 0.5}, {6.5, 2.8, 1.0, 0.4}, {11.3, 5.5, 0.5, 1.0}, {8.0, 7.3, 0.8, 0.5},
+                                                                     {2.7, 4.5, 0.5, 0.8}})
+    add_box(world, x, y, w, h);
+  return world;
+}
+
+// 곧은 복도 30 m (폭 2.4 m): 양쪽 문 감실 (폭 1 m · 깊이 0.3 m) 이 비슷한 간격으로 — 비슷하게 생겼지만 loop 는 없다
+std::vector<Segment> corridor() {
+  std::vector<Segment> world;
+  const auto wall = [&](double y, double depth, const std::vector<double>& doors) {
+    double x = 0.0;
+    for (const double door : doors) {
+      world.push_back({x, y, door, y});
+      world.push_back({door, y, door, y + depth}), world.push_back({door, y + depth, door + 1.0, y + depth}), world.push_back({door + 1.0, y + depth, door + 1.0, y});
+      x = door + 1.0;
+    }
+    world.push_back({x, y, 30.0, y});
+  };
+  wall(-1.2, -0.3, {2.0, 5.1, 8.0, 11.2, 14.0, 17.1, 20.0, 23.2, 26.0});
+  wall(1.2, 0.3, {3.5, 6.4, 9.6, 12.5, 15.4, 18.6, 21.5, 24.4, 27.6});
+  world.push_back({0.0, -1.2, 0.0, 1.2}), world.push_back({30.0, -1.2, 30.0, 1.2});
+  return world;
+}
+
+// 깊이 카메라 한 장 (시야 87° · 6 m) 을 바닥에 내린 점 (센서 좌표)
+ScanPoints camera_view(const std::vector<Segment>& world, const Pose2& sensor) {
+  ScanPoints points;
+  constexpr int kRays = 120;
+  const double fov = 87.0 * std::numbers::pi / 180.0;
+  for (int r = 0; r < kRays; ++r) {
+    const double a = -fov / 2 + fov * r / (kRays - 1), dx = std::cos(sensor[2] + a), dy = std::sin(sensor[2] + a);
+    double best = 6.0;
+    for (const auto& s : world) {
+      const double ex = s.x1 - s.x0, ey = s.y1 - s.y0, den = dx * ey - dy * ex;
+      if (std::abs(den) < 1e-12) continue;
+      const double wx = s.x0 - sensor[0], wy = s.y0 - sensor[1];
+      const double t = (wx * ey - wy * ex) / den, u = (wx * dy - wy * dx) / den;
+      if (t > 0.05 && u >= 0.0 && u <= 1.0) best = std::min(best, t);
+    }
+    if (best < 6.0) points.emplace_back(best * std::cos(a), best * std::sin(a));
+  }
+  return points;
+}
+
+// 손에 든 카메라로 길을 따라 걷는다 (0.1 m 마다 keyframe · 걸으며 ±75° 둘러본다). 잰 이음은 걸음마다 yaw 가 drift 씩 밀렸다 → 쌓인 자세 (poses) · 1 m 마다 묶음
+struct Run {
+  std::vector<std::shared_ptr<const srf_cartographer::Keyframe>> frames;
+  std::vector<Pose2> truth, poses;
+  std::vector<srf_cartographer::Submap> submaps;
+};
+Run walk(const std::vector<Segment>& world, const std::vector<std::array<double, 2>>& path, double drift) {
+  Run run;
+  double s = 0.0;
+  for (std::size_t w = 1; w < path.size(); ++w) {
+    const double len = std::hypot(path[w][0] - path[w - 1][0], path[w][1] - path[w - 1][1]), heading = std::atan2(path[w][1] - path[w - 1][1], path[w][0] - path[w - 1][0]);
+    for (double t = w == 1 ? 0.0 : 0.1; t <= len + 1e-9; t += 0.1, s += 0.1) {
+      const double look = 1.3 * std::sin(2.0 * std::numbers::pi * s / 3.0);
+      run.truth.push_back({path[w - 1][0] + t * std::cos(heading), path[w - 1][1] + t * std::sin(heading), srf_cartographer::wrap_angle(heading + look)});
+    }
+  }
+  double submap_travel = 0.0;
+  for (std::size_t i = 0; i < run.truth.size(); ++i) {
+    auto frame = std::make_shared<srf_cartographer::Keyframe>();
+    frame->cloud = camera_view(world, run.truth[i]);
+    frame->cloud_layer.assign(frame->cloud.size(), 0);
+    if (i == 0) {
+      run.poses.push_back(run.truth[0]);
+    } else {
+      auto measured = srf_cartographer::compose(srf_cartographer::inverse(run.truth[i - 1]), run.truth[i]);
+      measured[2] += drift;
+      frame->from_previous = measured, frame->chained = true;
+      submap_travel += std::hypot(measured[0], measured[1]);
+      run.poses.push_back(srf_cartographer::compose(run.poses.back(), measured));
+    }
+    if (run.submaps.empty() || submap_travel >= 1.0) {
+      run.submaps.push_back({run.poses.back(), std::make_shared<ProbabilityGrid>(0.05), i, 0, {}});
+      submap_travel = 0.0;
+    }
+    auto& submap = run.submaps.back();
+    ++submap.count;
+    frame->submap = run.submaps.size() - 1;
+    frame->local = srf_cartographer::compose(srf_cartographer::inverse(submap.pose), run.poses.back());
+    const double c = std::cos(frame->local[2]), sn = std::sin(frame->local[2]);
+    ScanPoints hits;
+    for (const auto& [x, y] : frame->cloud) hits.emplace_back(frame->local[0] + c * x - sn * y, frame->local[1] + sn * x + c * y);
+    submap.grid->insert({frame->local[0], frame->local[1]}, hits);
+    run.frames.push_back(std::move(frame));
+  }
+  return run;
+}
+
+// 노드처럼 keyframe 이 쌓이는 동안 (5 장마다) loop 를 찾아 닫은 것 모두: {지금 keyframe, 결과} (풀어 고친 자세는 다음 찾기에 안 넣는다 — 찾을 때마다 따로)
+std::vector<std::pair<std::size_t, srf_cartographer::LoopClosure>> closures(const srf_cartographer::LoopCloser& closer, const Run& run, double* worst_ms = nullptr) {
+  std::vector<std::pair<std::size_t, srf_cartographer::LoopClosure>> out;
+  for (std::size_t k = 20; k < run.frames.size(); k += 5) {
+    std::vector<std::shared_ptr<const srf_cartographer::Keyframe>> frames(run.frames.begin(), run.frames.begin() + static_cast<std::ptrdiff_t>(k + 1));
+    std::vector<Pose2> poses(run.poses.begin(), run.poses.begin() + static_cast<std::ptrdiff_t>(k + 1));
+    std::vector<srf_cartographer::Submap> submaps;
+    for (const auto& submap : run.submaps)
+      if (submap.first <= k) submaps.push_back(submap), submaps.back().count = std::min(submap.count, k + 1 - submap.first);
+    const std::vector<srf_cartographer::PoseGraphEdge> loops;
+    const auto start = std::chrono::steady_clock::now();
+    auto closure = closer.find(srf_cartographer::LoopInput{frames, poses, submaps, loops, 0.05});
+    if (worst_ms != nullptr) *worst_ms = std::max(*worst_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    if (closure) out.emplace_back(k, std::move(*closure));
+  }
+  return out;
+}
+
+double yaw_gap(double a, double b) { return std::abs(srf_cartographer::wrap_angle(a - b)); }
+
+}  // namespace place_test
+
+// 방향이 정해진 장면을 돌리고 옮겨 보면: Scan Context 는 돈 각도 (sector 단위) 를, MapClosures 는 옮긴 자세까지 그대로 준다 (부호 · 좌표 약속)
+SRF_TEST(place_descriptors_find_the_turn_between_two_views) {
+  const auto world = place_test::office_loop();
+  std::vector<srf_cartographer::PlacePoint> base;
+  const Pose2 at{2.0, 1.5, 0.0};
+  for (double yaw = -3.0; yaw < 3.2; yaw += 1.5)  // 한 자리에서 둘러본 점 (360°)
+    for (const auto& [x, y] : place_test::camera_view(world, {at[0], at[1], yaw})) base.push_back({std::cos(yaw) * x - std::sin(yaw) * y, std::sin(yaw) * x + std::cos(yaw) * y, 0});
+  const Pose2 moved{0.6, -0.3, 0.7};  // candidate (base) 좌표에서 본 query 자세
+  std::vector<srf_cartographer::PlacePoint> query;
+  for (const auto& p : base) {
+    const auto q = srf_cartographer::compose(srf_cartographer::inverse(moved), Pose2{p.x, p.y, 0.0});
+    query.push_back({q[0], q[1], 0});
+  }
+  const auto a = srf_cartographer::make_scan_context(base, 20, 60, 8.0);
+  std::vector<srf_cartographer::PlacePoint> turned;  // 자리는 그대로 · 돌기만
+  for (const auto& p : base) turned.push_back({std::cos(-0.7) * p.x - std::sin(-0.7) * p.y, std::sin(-0.7) * p.x + std::cos(-0.7) * p.y, 0});
+  const auto [distance, yaw] = srf_cartographer::scan_context_distance(srf_cartographer::make_scan_context(turned, 20, 60, 8.0), a);
+  CHECK(distance < 0.1);
+  CHECK(place_test::yaw_gap(yaw, 0.7) < 6.0 * std::numbers::pi / 180.0);  // sector 하나 (6°) 안
+  const auto [far, far_yaw] = srf_cartographer::scan_context_distance(srf_cartographer::make_scan_context(query, 20, 60, 8.0), a);
+  std::printf("  scan context: 돌기만 거리 %.3f · yaw %.1f° / 0.67 m 옮기고 돌면 거리 %.3f · yaw %.1f° (참 40.1° — Scan Context 는 자리가 같을 때만, 그래서 지역 지도의 0.2 m 마다 후보)\n", distance, yaw * 180.0 / std::numbers::pi, far, far_yaw * 180.0 / std::numbers::pi);
+  const auto features = srf_cartographer::make_place_features(base, 8.0, 0.05, 0.05);
+  const auto query_features = srf_cartographer::make_place_features(query, 8.0, 0.05, 0.05);
+  const auto match = srf_cartographer::match_place_features(query_features, features, 50, 0.15);
+  CHECK(match.has_value());
+  if (match) {
+    std::printf("  map closures: 특징 %zu · %zu, inlier %zu, 자세 (%.2f, %.2f, %.1f°) (참 0.60, -0.30, 40.1°)\n", features.at.size(), query_features.at.size(), match->inliers,
+                match->candidate_from_query[0], match->candidate_from_query[1], match->candidate_from_query[2] * 180.0 / std::numbers::pi);
+    CHECK(std::hypot(match->candidate_from_query[0] - moved[0], match->candidate_from_query[1] - moved[1]) < 0.2);
+    CHECK(place_test::yaw_gap(match->candidate_from_query[2], moved[2]) < 3.0 * std::numbers::pi / 180.0);
+  }
+}
+
+// 사무실 고리를 한 바퀴 반 돈다 — 처음 자리에 오면 쌓인 밀림이 1 m · 20° 를 넘는다: 지금 자세 둘레만 보는 SubmapLoopCloser 는 못 닫고,
+//   ScanContext · MapClosures 는 지도 전체에서 그 자리를 찾아 맞는 keyframe · 자세로 닫는다 (닫은 것이 모두 맞는 자리)
+SRF_TEST(place_loop_closers_close_a_drifted_loop_the_submap_closer_misses) {
+  const auto run = place_test::walk(place_test::office_loop(), {{1.5, 1.5}, {12.5, 1.5}, {12.5, 8.5}, {1.5, 8.5}, {1.5, 1.5}, {12.5, 1.5}, {12.5, 8.5}}, 0.06 * std::numbers::pi / 180.0);
+  const std::size_t back = 360;  // 한 바퀴 (36 m) 돌아 처음 자리
+  const double drift = std::hypot(run.poses[back][0] - run.truth[back][0], run.poses[back][1] - run.truth[back][1]);
+  std::printf("  keyframe %zu · 묶음 %zu · 처음 자리에 돌아왔을 때 밀림 %.2f m %.1f°\n", run.frames.size(), run.submaps.size(), drift, place_test::yaw_gap(run.poses[back][2], run.truth[back][2]) * 180.0 / std::numbers::pi);
+  CHECK(drift > 1.0);
+  srf_engine::Context context;
+  srf_engine::Node node(context, "loop_host");
+  srf_cartographer::SubmapLoopCloser submap;
+  srf_cartographer::ScanContextLoopCloser scan_context;
+  srf_cartographer::MapClosuresLoopCloser map_closures;
+  submap.configure(node, "loop"), scan_context.configure(node, "loop"), map_closures.configure(node, "loop");  // 같은 자리 — min_score · min_travel 을 같이 쓴다
+  CHECK(place_test::closures(submap, run).empty());
+  for (const srf_cartographer::LoopCloser* closer : {static_cast<const srf_cartographer::LoopCloser*>(&scan_context), static_cast<const srf_cartographer::LoopCloser*>(&map_closures)}) {
+    double worst_ms = 0.0;
+    const auto found = place_test::closures(*closer, run, &worst_ms);
+    CHECK(!found.empty());
+    std::printf("  %s: 닫은 것 %zu 번 · find 최대 %.1f ms\n", closer->description().substr(0, 12).c_str(), found.size(), worst_ms);
+    for (const auto& [k, closure] : found) {  // 닫은 것마다 이음이 참 상대 자세와 맞는다 (엉뚱한 곳은 하나도 없다 — MapClosures 는 2 m 떨어진 keyframe 도 바르게 잇는다)
+      const auto& loop = closure.loops.back();
+      const Pose2 truth = srf_cartographer::compose(srf_cartographer::inverse(run.truth[loop.from]), run.truth[k]);
+      if (std::hypot(loop.measured[0] - truth[0], loop.measured[1] - truth[1]) >= 0.1)
+        std::printf("    틀림: keyframe %zu ↔ %zu 실제 (%.2f, %.2f, %.1f°) 이음 (%.2f, %.2f, %.1f°)\n", loop.from, k, truth[0], truth[1], truth[2] * 180.0 / std::numbers::pi,
+                    loop.measured[0], loop.measured[1], loop.measured[2] * 180.0 / std::numbers::pi);
+      CHECK(std::hypot(loop.measured[0] - truth[0], loop.measured[1] - truth[1]) < 0.1);
+      CHECK(place_test::yaw_gap(loop.measured[2], truth[2]) < 2.0 * std::numbers::pi / 180.0);
+    }
+    if (found.empty()) continue;
+    const auto& [k, closure] = found.front();
+    const auto& loop = closure.loops.back();
+    const Pose2 truth = srf_cartographer::compose(srf_cartographer::inverse(run.truth[loop.from]), run.truth[k]);
+    const auto& fixed = closure.optimized[k];
+    std::printf("  %s: keyframe %zu ↔ %zu (실제 %.2f m 떨어짐) · 점수 %.2f · 이음 오차 %.3f m %.1f° · 푼 뒤 지금 자세 오차 %.3f m %.1f°\n", closer->description().substr(0, 12).c_str(),
+                loop.from, k, std::hypot(truth[0], truth[1]), closure.score, std::hypot(loop.measured[0] - truth[0], loop.measured[1] - truth[1]),
+                place_test::yaw_gap(loop.measured[2], truth[2]) * 180.0 / std::numbers::pi, std::hypot(fixed[0] - run.truth[k][0], fixed[1] - run.truth[k][1]),
+                place_test::yaw_gap(fixed[2], run.truth[k][2]) * 180.0 / std::numbers::pi);
+    CHECK(loop.to == k);
+    CHECK(std::hypot(loop.measured[0] - truth[0], loop.measured[1] - truth[1]) < 0.1);
+    CHECK(place_test::yaw_gap(loop.measured[2], truth[2]) < 2.0 * std::numbers::pi / 180.0);
+    // 푼 뒤 지금 자세: 옛 keyframe 자체의 밀림 (처음부터 쌓인 것) 이 남아 0 은 아니다 — 밀림의 1/4 아래로
+    CHECK(std::hypot(fixed[0] - run.truth[k][0], fixed[1] - run.truth[k][1]) < 0.3);
+    CHECK(place_test::yaw_gap(fixed[2], run.truth[k][2]) < 0.25 * place_test::yaw_gap(run.poses[k][2], run.truth[k][2]));
+  }
+}
+
+// 문 감실이 비슷한 간격으로 이어진 곧은 복도를 끝까지 걸으면 (loop 없음) 아무것도 닫지 않는다.
+//   막는 것은 주로 옮기는 양 한도다 — 비슷한 문 앞은 descriptor 문턱 · 매칭 점수를 넘기도 한다 (곧은 길에서 엉뚱한 문은 지나온 거리만큼 옮기려 한다)
+SRF_TEST(place_loop_closers_do_not_close_a_similar_looking_corridor) {
+  const auto run = place_test::walk(place_test::corridor(), {{0.5, 0.0}, {29.5, 0.0}}, 0.02 * std::numbers::pi / 180.0);
+  srf_engine::Context context;
+  srf_engine::Node node(context, "loop_host");
+  srf_cartographer::SubmapLoopCloser submap;
+  srf_cartographer::ScanContextLoopCloser scan_context;
+  srf_cartographer::MapClosuresLoopCloser map_closures;
+  submap.configure(node, "loop"), scan_context.configure(node, "loop"), map_closures.configure(node, "loop");
+  CHECK(place_test::closures(submap, run).empty());
+  CHECK(place_test::closures(scan_context, run).empty());
+  CHECK(place_test::closures(map_closures, run).empty());
+}
+
+// ring key 후보 고르기를 keyframe 10000 개에 다 재도 얼마인가 (GPU 로 옮길지 정하려고 잰다)
+SRF_TEST(scan_context_ring_key_search_is_cheap_on_cpu) {
+  std::vector<srf_cartographer::ScanContext> all(10000);
+  std::uint32_t seed = 1;
+  for (auto& sc : all) {
+    sc.rings = 20, sc.sectors = 60;
+    for (int r = 0; r < 20; ++r) sc.ring_key.push_back(static_cast<float>((seed = seed * 1664525U + 1013904223U) >> 8) / 16777216.0f);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  double best = 1e9;
+  for (const auto& sc : all) best = std::min(best, srf_cartographer::ring_key_distance(all.front(), sc));
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  std::printf("  ring key 10000 개 다 재기: %.3f ms\n", ms);
+  CHECK(best == 0.0);
+  CHECK(ms < 50.0);
+}
+
+// SubmapLoopCloser 가 받아들인 loop 이음을 다음 찾기에 다시 넣어도 (노드처럼) 같은 묶음을 가리킨다 — keyframe 이 늘어도 번호가 밀리지 않는다
+SRF_TEST(submap_loop_closer_lets_a_better_match_replace_a_wrong_old_loop) {
+  const auto run = place_test::walk(place_test::office_loop(), {{1.5, 1.5}, {12.5, 1.5}, {12.5, 8.5}, {1.5, 8.5}, {1.5, 1.5}, {12.5, 1.5}, {12.5, 8.5}}, 0.004 * std::numbers::pi / 180.0);
+  srf_engine::Context context;
+  srf_engine::Node node(context, "loop_host");
+  srf_cartographer::SubmapLoopCloser closer;
+  closer.configure(node, "loop");
+  std::size_t tried = 0;
+  for (std::size_t k = 20; k < run.frames.size() && tried == 0; k += 5) {
+    std::vector<std::shared_ptr<const srf_cartographer::Keyframe>> frames(run.frames.begin(), run.frames.begin() + static_cast<std::ptrdiff_t>(k + 1));
+    std::vector<Pose2> poses(run.poses.begin(), run.poses.begin() + static_cast<std::ptrdiff_t>(k + 1));
+    std::vector<srf_cartographer::Submap> submaps;
+    for (const auto& submap : run.submaps)
+      if (submap.first <= k) submaps.push_back(submap), submaps.back().count = std::min(submap.count, k + 1 - submap.first);
+    const auto right = closer.find(srf_cartographer::LoopInput{frames, poses, submaps, {}, 0.05});
+    if (!right) continue;
+    ++tried;
+    auto wrong = right->loops.back();  // 같은 묶음에 1 m 틀리게 닫힌 예전 loop (조금 전 keyframe)
+    while (wrong.to > 0 && std::hypot(poses[k][0] - poses[wrong.to][0], poses[k][1] - poses[wrong.to][1]) < 1.1) --wrong.to;
+    wrong.measured[0] += 1.0;
+    wrong.score = 0.1;
+    const auto fixed = closer.find(srf_cartographer::LoopInput{frames, poses, submaps, {wrong}, 0.05});
+    CHECK(fixed.has_value());
+    if (fixed) CHECK_EQ(1U, fixed->loops.size());  // 틀린 것은 버렸다
+    wrong.score = 0.99;  // 예전 것이 더 잘 맞았으면 그대로 믿는다
+    CHECK(!closer.find(srf_cartographer::LoopInput{frames, poses, submaps, {wrong}, 0.05}).has_value());
+  }
+  CHECK_EQ(1U, tried);
+}
+
+SRF_TEST(submap_loop_closer_keeps_its_old_loops_as_keyframes_grow) {
+  const auto run = place_test::walk(place_test::office_loop(), {{1.5, 1.5}, {12.5, 1.5}, {12.5, 8.5}, {1.5, 8.5}, {1.5, 1.5}, {12.5, 1.5}, {12.5, 8.5}}, 0.004 * std::numbers::pi / 180.0);
+  srf_engine::Context context;
+  srf_engine::Node node(context, "loop_host");
+  srf_cartographer::SubmapLoopCloser closer;
+  closer.configure(node, "loop");
+  std::vector<srf_cartographer::PoseGraphEdge> loops;
+  std::size_t closed = 0;
+  double worst = 0.0;
+  for (std::size_t k = 20; k < run.frames.size(); k += 5) {
+    std::vector<std::shared_ptr<const srf_cartographer::Keyframe>> frames(run.frames.begin(), run.frames.begin() + static_cast<std::ptrdiff_t>(k + 1));
+    std::vector<Pose2> poses(run.poses.begin(), run.poses.begin() + static_cast<std::ptrdiff_t>(k + 1));
+    std::vector<srf_cartographer::Submap> submaps;
+    for (const auto& submap : run.submaps)
+      if (submap.first <= k) submaps.push_back(submap), submaps.back().count = std::min(submap.count, k + 1 - submap.first);
+    auto closure = closer.find(srf_cartographer::LoopInput{frames, poses, submaps, loops, 0.05});
+    if (!closure) continue;
+    ++closed;
+    loops = closure->loops;
+    worst = 0.0;
+    for (std::size_t i = 0; i <= k; ++i) worst = std::max(worst, std::hypot(closure->optimized[i][0] - run.truth[i][0], closure->optimized[i][1] - run.truth[i][1]));
+  }
+  std::printf("  submap loop: 닫은 것 %zu 번 · 남은 이음 %zu · 마지막 풀이의 최대 오차 %.3f m\n", closed, loops.size(), worst);
+  CHECK(closed >= 3);
+  CHECK(loops.size() >= 3);  // 예전 이음이 엉뚱한 마디를 가리키면 풀고 나서 어긋나 버려진다
+  CHECK(worst < 0.3);
+}
+
+namespace {
+// 글자 그림 → 지도 (0.05 m 칸): '.' 빈 칸 20 · '#' 벽 90 · '~' 반반 50 · '?' 모름
+srf_engine::msgs::OccupancyGrid drawn(const std::vector<std::string>& rows) {
+  srf_engine::msgs::OccupancyGrid map;
+  map.info.resolution = 0.05;
+  map.info.width = static_cast<std::uint32_t>(rows[0].size()), map.info.height = static_cast<std::uint32_t>(rows.size());
+  for (const auto& row : rows)
+    for (const char c : row) map.data.push_back(c == '?' ? std::int8_t{-1} : c == '#' ? std::int8_t{90} : c == '~' ? std::int8_t{50} : std::int8_t{20});
+  return map;
+}
+std::string filled_cells(const srf_engine::msgs::OccupancyGrid& before, const srf_engine::msgs::OccupancyGrid& after) {  // 바뀐 칸 번호
+  std::string out;
+  for (std::size_t i = 0; i < before.data.size(); ++i)
+    if (before.data[i] != after.data[i]) out += std::to_string(i) + (before.data[i] == -1 && after.data[i] == 0 ? " " : "! ");
+  return out;
+}
+std::string fill(const std::vector<std::string>& rows, double diameter) {
+  const auto before = drawn(rows);
+  auto after = before;
+  (void)srf_cartographer::fill_holes(after, diameter);
+  return filled_cells(before, after);
+}
+}  // namespace
+
+SRF_TEST(fill_holes_fills_only_small_unknown_cells_inside_free_space) {
+  CHECK_EQ(std::string("6 "), fill({"....", ".?.."}, 0.0) + fill({".....", ".?...", "....."}, 0.15));
+  CHECK_EQ(std::string(), fill({".....", ".?#..", "....."}, 0.5));   // 벽에 닿았다
+  CHECK_EQ(std::string(), fill({"..#..", ".?...", "....."}, 0.5));   // 비스듬히 닿아도
+  CHECK_EQ(std::string(), fill({".....", ".?~..", "....."}, 0.5));   // 벽인지 반반인 칸도 빈 칸이 아니다
+  CHECK_EQ(std::string(), fill({".....", ".?...", ".?..."}, 0.5));   // 지도 가장자리 = 바깥과 이어졌다
+  CHECK_EQ(std::string(), fill({"?....", ".?...", "..?..", "....."}, 0.5));  // 비스듬히 바깥과 이어졌다
+  CHECK_EQ(std::string(), fill({".......", "###?###", "......."}, 0.5));     // 벽의 틈 (문)
+  // 2 × 2 칸을 담는 원: 0.1 × √2 = 0.1414 m — 값보다 작은 것만
+  const std::vector<std::string> square{"....", ".??.", ".??.", "...."};
+  CHECK_EQ(std::string(), fill(square, 0.141));
+  CHECK_EQ(std::string("5 6 9 10 "), fill(square, 0.142));
+  // 길고 가는 것은 길이로 잰다 (4 칸: 0.206 m)
+  CHECK_EQ(std::string(), fill({"......", ".????.", "......"}, 0.2));
+  // 채운 칸이 옆 덩어리를 채우게 하지 않는다 · 저마다 따로 본다
+  CHECK_EQ(std::string("8 "), fill({".......", ".?.??#.", "......."}, 0.15));
+  srf_engine::msgs::OccupancyGrid empty;
+  empty.info.resolution = 0.05;
+  CHECK_EQ(std::size_t{0}, srf_cartographer::fill_holes(empty, 0.15));
+}
+
+SRF_TEST(fill_holes_is_quick_on_a_large_map) {
+  srf_engine::msgs::OccupancyGrid map;
+  map.info.resolution = 0.05, map.info.width = map.info.height = 2000;
+  map.data.assign(4000000, -1);
+  std::uint32_t seed = 1;
+  for (int y = 300; y < 1700; ++y)  // 둘레는 바깥 모름, 안은 빈 칸에 2 % 구멍
+    for (int x = 300; x < 1700; ++x) map.data[static_cast<std::size_t>(y * 2000 + x)] = (seed = seed * 1664525U + 1013904223U) / 65536U % 50 == 0 ? std::int8_t{-1} : std::int8_t{20};
+  const auto start = std::chrono::steady_clock::now();
+  const auto filled = srf_cartographer::fill_holes(map, 0.15);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  std::printf("  fill_holes 2000x2000: %zu cells, %.0f ms\n", filled, ms);
+  CHECK(filled > 10000U);
+  CHECK(ms < 2000.0);
+}
+
+namespace {
+// 면 위 1.5 cm 간격의 점: at + a·u + b·v (a · b 는 가운데가 0), 색은 a 를 따라 바뀐다. keep(a, b) 인 곳만
+template <class Keep>
+void add_patch(srf_cartographer::SurfacePoints& out, const std::array<double, 3>& at, const std::array<double, 3>& u, const std::array<double, 3>& v, double half_u, double half_v, const Keep& keep) {
+  for (double a = -half_u; a <= half_u; a += 0.015)
+    for (double b = -half_v; b <= half_v; b += 0.015) {
+      if (!keep(a, b)) continue;
+      out.points.push_back({static_cast<float>(at[0] + a * u[0] + b * v[0]), static_cast<float>(at[1] + a * u[1] + b * v[1]), static_cast<float>(at[2] + a * u[2] + b * v[2])});
+      out.colors.push_back({static_cast<std::uint8_t>(128 + 100 * a / half_u), 60, 200});
+    }
+}
+}  // namespace
+
+SRF_TEST(surface_hole_points_fill_a_hole_in_a_flat_surface_only) {
+  using srf_cartographer::surface_hole_points;
+  const std::array<double, 3> up{0, 0, 1}, along{std::cos(0.5), std::sin(0.5), 0}, across{-std::sin(0.5), std::cos(0.5), 0};  // 비스듬한 벽
+  const auto hole = [](double at_a, double at_b, double size) { return [=](double a, double b) { return std::hypot(a - at_a, b - at_b) > size / 2; }; };
+  srf_cartographer::SurfacePoints wall;
+  add_patch(wall, {1, 2, 0.6}, along, up, 0.6, 0.5, hole(0.1, 0.05, 0.12));
+  CHECK_EQ(std::size_t{0}, surface_hole_points(wall, 0.02, 0.1).points.size());  // 구멍이 값보다 크다
+  const auto made = surface_hole_points(wall, 0.02, 0.2);
+  CHECK(made.points.size() > 15U && made.points.size() < 50U);  // 0.12 m 원 ÷ 2 cm 칸 = 28
+  CHECK_EQ(made.points.size(), made.colors.size());
+  int low = 255, high = 0;
+  for (std::size_t n = 0; n < made.points.size(); ++n) {
+    const double dx = made.points[n][0] - 1, dy = made.points[n][1] - 2, dz = made.points[n][2] - 0.6;
+    CHECK_NEAR(0.0, dx * across[0] + dy * across[1], 0.005);                                    // 벽 위
+    CHECK(std::hypot(dx * along[0] + dy * along[1] - 0.1, dz - 0.05) < 0.08);                   // 구멍 안
+    low = std::min<int>(low, made.colors[n][0]), high = std::max<int>(high, made.colors[n][0]);  // 구멍 양쪽의 색 (135 · 155) 사이에서 바뀐다
+  }
+  CHECK(low > 130 && high < 160 && high - low >= 5);
+
+  srf_cartographer::SurfacePoints boxes;  // 나란한 상자 둘 (사이 8 cm): 위아래가 뚫린 틈
+  add_patch(boxes, {0, 0, 0.3}, {1, 0, 0}, up, 0.4, 0.3, [](double a, double) { return std::abs(a) > 0.04; });
+  CHECK_EQ(std::size_t{0}, surface_hole_points(boxes, 0.02, 0.3).points.size());
+
+  srf_cartographer::SurfacePoints edge;  // 벽 가장자리의 파인 곳
+  add_patch(edge, {0, 0, 0.3}, {1, 0, 0}, up, 0.4, 0.3, hole(0.0, 0.3, 0.12));
+  CHECK_EQ(std::size_t{0}, surface_hole_points(edge, 0.02, 0.3).points.size());
+
+  srf_cartographer::SurfacePoints clutter;  // 어수선한 덩어리: 자르면 어디나 구멍이 있지만 면이 아니다
+  std::uint32_t seed = 1;
+  const auto next = [&seed] { return static_cast<float>((seed = seed * 1664525U + 1013904223U) / 65536U) / 65536.0F; };
+  for (int n = 0; n < 12000; ++n) clutter.points.push_back({next(), next(), next()}), clutter.colors.push_back({1, 2, 3});
+  CHECK_EQ(std::size_t{0}, surface_hole_points(clutter, 0.02, 0.2).points.size());
+}
+
+SRF_TEST(surface_hole_points_time) {
+  for (const std::size_t wanted : {std::size_t{50000}, std::size_t{300000}}) {
+    srf_cartographer::SurfacePoints room;  // 바닥과 네 벽, 0.4 m 마다 구멍
+    const double side = std::sqrt(static_cast<double>(wanted) * 0.015 * 0.015 / 1.8) / 2;
+    const auto keep = [](double a, double b) { return std::hypot(a - 0.4 * std::round(a / 0.4), b - 0.4 * std::round(b / 0.4)) > 0.05; };
+    add_patch(room, {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, side, side, keep);
+    for (const double s : {-1.0, 1.0}) {
+      add_patch(room, {s * side, 0, side * 0.2}, {0, 1, 0}, {0, 0, 1}, side, side * 0.2, keep);
+      add_patch(room, {0, s * side, side * 0.2}, {1, 0, 0}, {0, 0, 1}, side, side * 0.2, keep);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto made = srf_cartographer::surface_hole_points(room, 0.02, 0.15);
+    std::printf("  surface_hole_points %zu points: +%zu, %.0f ms\n", room.points.size(), made.points.size(),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    CHECK(made.points.size() > room.points.size() / 100);
+  }
+}
+
+SRF_TEST(fill_holes_parameters_explain_what_they_refuse) {
+  srf_engine::Context context;
+  srf_cartographer::CartographerNode cartographer(context, "cartographer");
+  const auto reason = [&](const std::string& name, const srf_engine::ParamValue& value) -> std::string {
+    try {
+      context.parameters().set("cartographer", name, value);
+      return "";
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+  };
+  for (const char* name : {"fill_holes_2d", "fill_holes_3d"}) {
+    CHECK_EQ(std::string("none"), std::get<std::string>(context.parameters().get("cartographer", name)));
+    CHECK_EQ(std::string(), reason(name, std::string("0.15")));
+    for (const char* bad : {"", "0", "-0.1", "abc", "0.15m", "nan", "inf"}) CHECK(reason(name, std::string(bad)).find("0 보다 큰 지름") != std::string::npos);
+    CHECK_EQ(std::string("0.15"), std::get<std::string>(context.parameters().get("cartographer", name)));  // 거절하면 앞의 값 그대로
+    CHECK(reason(name, 0.15).find("따옴표로 감싼다: '0.15'") != std::string::npos);
+    CHECK_EQ(std::string(), reason(name, std::string("none")));
+    std::string at_start;  // 켤 때 (yaml 의 따옴표 없는 0.15)
+    try {
+      srf_cartographer::CartographerNode other(context, std::string("other_") + name, {{name, 0.15}});
+    } catch (const std::exception& error) {
+      at_start = error.what();
+    }
+    CHECK(at_start.find("따옴표로 감싼다: '0.15'") != std::string::npos);
+  }
+  CHECK(reason("fill_holes_2d", std::string("full")).find("길을 찾는다") != std::string::npos);
+  // surface 는 채운 3D 면이 있어야 한다. 쓰는 동안은 3D 채우기를 못 끈다
+  CHECK(reason("fill_holes_2d", std::string("surface")).find("fill_holes_3d") != std::string::npos);
+  CHECK_EQ(std::string(), reason("fill_holes_3d", std::string("full")));
+  CHECK_EQ(std::string(), reason("fill_holes_2d", std::string("surface")));
+  CHECK(reason("fill_holes_3d", std::string("none")).find("fill_holes_2d 를 먼저") != std::string::npos);
+  CHECK_EQ(std::string(), reason("fill_holes_3d", std::string("0.3")));
+  CHECK_EQ(std::string(), reason("fill_holes_2d", std::string("none")));
+  CHECK_EQ(std::string(), reason("fill_holes_3d", std::string("none")));
+  srf_cartographer::CartographerNode both(context, "both", {{"fill_holes_2d", std::string("surface")}, {"fill_holes_3d", std::string("full")}});  // 켤 때는 차례와 상관없이
+  CHECK_EQ(std::string("surface"), std::get<std::string>(context.parameters().get("both", "fill_holes_2d")));
+}
+
+SRF_TEST(fill_holes_changes_only_the_published_map) {  // 켰다 껐다: 내는 map 만 바뀌고, 끄면 바이트까지 처음과 같다
+  auto time = std::make_shared<srf_engine::SimulatedTimeSource>(100.0);
+  srf_engine::Context::Options options;
+  options.time_source = time;
+  srf_engine::Context context(options);
+  srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"points_topic", std::string("")}, {"mode", std::string("mapping")}, {"map_publish_period_sec", 0.1}});
+  srf_engine::Node client(context, "cartographer_client");
+  srf_tf::TransformBroadcaster broadcaster(client);
+  srf_engine::msgs::OccupancyGrid map;
+  std::mutex map_mutex;
+  auto subscription = context.topics().subscribe<srf_engine::msgs::OccupancyGrid>("map", [&](const srf_engine::msgs::OccupancyGrid& m) {
+    std::lock_guard<std::mutex> lock(map_mutex);
+    map = m;
+  });
+  const auto latest = [&] {
+    for (int i = 0; i < 5; ++i) time->advance(0.1), std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::lock_guard<std::mutex> lock(map_mutex);
+    return map;
+  };
+  for (int i = 0; i < 3; ++i) {  // 4 m 방을 4° 마다의 광선으로: 광선 사이가 모름으로 남는다
+    const double stamp = 100.0 + 0.2 * i, x = 0.3 * i;
+    time->set(stamp);
+    srf_engine::msgs::TransformStamped odom;
+    odom.header = srf_engine::msgs::Header{stamp, "odom"};
+    odom.child_frame_id = "base_footprint";
+    odom.transform.translation.x = x;
+    odom.transform.rotation.w = 1.0;
+    broadcaster.send_transform(odom);
+    srf_engine::msgs::LaserScan scan;
+    scan.header = srf_engine::msgs::Header{stamp, "base_footprint"};
+    scan.angle_increment = std::numbers::pi / 45.0, scan.angle_min = -std::numbers::pi;
+    scan.range_min = 0.1, scan.range_max = 10.0;
+    for (int k = 0; k < 90; ++k) {
+      const double c = std::cos(scan.angle_min + k * scan.angle_increment), s = std::sin(scan.angle_min + k * scan.angle_increment);
+      scan.ranges.push_back(static_cast<float>(std::min(c > 0 ? (2.0 - x) / c : c < 0 ? (-2.0 - x) / c : 1e9, s > 0 ? 2.0 / s : s < 0 ? -2.0 / s : 1e9)));
+    }
+    client.publish("scan", scan);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  const auto off = latest();
+  const auto cells = cartographer.map_cells();
+  context.parameters().set("cartographer", "fill_holes_2d", std::string("0.2"));  // 로봇이 서 있어도 다시 낸다
+  const auto on = latest();
+  auto wanted = off;
+  CHECK(srf_cartographer::fill_holes(wanted, 0.2) > 0U);
+  CHECK(on.data == wanted.data);
+  CHECK_EQ(cells, cartographer.map_cells());  // 맞추기에 쓰는 격자는 그대로
+  context.parameters().set("cartographer", "fill_holes_2d", std::string("none"));
+  CHECK(latest().data == off.data);
+}
+
+SRF_TEST(fill_holes_3d_adds_no_obstacle_and_is_not_saved) {
+  auto time = std::make_shared<srf_engine::SimulatedTimeSource>(100.0);
+  srf_engine::Context::Options options;
+  options.time_source = time;
+  srf_engine::Context context(options);
+  srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
+                                                                           {"map_surface_topic", std::string("map_surface")}, {"map_publish_period_sec", 0.1}});
+  srf_engine::Node client(context, "cartographer_client");
+  srf_tf::TransformBroadcaster broadcaster(client);
+  srf_engine::msgs::OccupancyGrid map;
+  srf_engine::msgs::PointCloud2 surface;
+  std::mutex mutex;
+  auto map_subscription = context.topics().subscribe<srf_engine::msgs::OccupancyGrid>("map", [&](const srf_engine::msgs::OccupancyGrid& m) {
+    std::lock_guard<std::mutex> lock(mutex);
+    map = m;
+  });
+  auto surface_subscription = context.topics().subscribe<srf_engine::msgs::PointCloud2>("map_surface", [&](const srf_engine::msgs::PointCloud2& m) {
+    std::lock_guard<std::mutex> lock(mutex);
+    surface = m;
+  });
+  using Points = std::vector<std::array<float, 3>>;
+  std::vector<std::array<std::uint8_t, 3>> colors;
+  const auto latest = [&] {
+    for (int i = 0; i < 30; ++i) time->advance(0.1), std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::lock_guard<std::mutex> lock(mutex);
+    Points points;
+    CHECK(srf_engine::read_cloud(surface, points, colors));
+    return points;
+  };
+  // 벽 (x = 2.03, 구멍: 벽 높이 구간 안 · 위) 과 바닥 (구멍 하나)
+  srf_cartographer::SurfacePoints scene;
+  const auto away = [](double a, double b, double x, double y) { return std::hypot(a - x, b - y) > 0.05; };
+  add_patch(scene, {2.03, 0, 0.6}, {0, 1, 0}, {0, 0, 1}, 1.0, 0.6, [&](double a, double b) { return away(a, b, 0.0, -0.3) && away(a, b, 0.5, 0.3); });
+  add_patch(scene, {1.2, 0, 0}, {1, 0, 0}, {0, 1, 0}, 0.7, 1.0, [&](double a, double b) { return away(a, b, 0.0, 0.0); });
+  srf_engine::msgs::TransformStamped odom;
+  odom.header = srf_engine::msgs::Header{100.0, "odom"};
+  odom.child_frame_id = "base_footprint";
+  odom.transform.rotation.w = 1.0;
+  broadcaster.send_transform(odom);
+  client.publish("points", srf_engine::make_cloud(scene.points, scene.colors, "base_footprint", 100.0));
+  const auto off = latest();
+  context.parameters().set("cartographer", "fill_holes_3d", std::string("0.15"));
+  const auto on = latest();
+  const auto near = [](const Points& points, double x, double y, double z) {
+    return std::count_if(points.begin(), points.end(), [&](const auto& p) { return std::hypot(p[0] - x, p[1] - y, p[2] - z) < 0.035; });
+  };
+  CHECK_EQ(0, near(off, 2.03, 0.0, 0.3) + near(off, 1.2, 0.0, 0.0) + near(off, 2.03, 0.5, 0.9));
+  CHECK(near(on, 2.03, 0.0, 0.3) > 3);          // 벽의 구멍
+  CHECK(near(on, 1.2, 0.0, 0.0) > 3);           // 바닥의 구멍
+  CHECK_EQ(0, near(on, 2.03, 0.5, 0.9));        // points_max_height 위는 안 채운다
+  CHECK(on.size() > off.size() && std::equal(off.begin(), off.end(), on.begin()));  // 원래 점은 그대로, 뒤에 더한다
+  // costmap (static_layer 65 이상 + voxel_layer: 0.05–0.5 m 의 점) 의 막힌 칸이 켜나 끄나 같다
+  const auto lethal = [&](const Points& points) {
+    std::vector<bool> out;
+    for (const auto v : map.data) out.push_back(v >= 65);
+    for (const auto& p : points) {
+      const auto i = static_cast<int>(std::floor((p[0] - map.info.origin.position.x) / map.info.resolution)), j = static_cast<int>(std::floor((p[1] - map.info.origin.position.y) / map.info.resolution));
+      if (p[2] >= 0.05 && p[2] <= 0.5 && i >= 0 && j >= 0 && i < static_cast<int>(map.info.width) && j < static_cast<int>(map.info.height)) out[static_cast<std::size_t>(j) * map.info.width + static_cast<std::size_t>(i)] = true;
+    }
+    return out;
+  };
+  CHECK(lethal(on) == lethal(off));
+  // 저장하는 surface.ply 에는 채운 점이 없다
+  const auto folder = std::filesystem::temp_directory_path() / "srf_cartographer_fill_test";
+  std::filesystem::create_directories(folder);
+  CHECK((client.call_service<srf_engine::msgs::String, srf_engine::msgs::Bool>("cartographer/write_state", srf_engine::msgs::String{(folder / "slam_state.bin").string()}).data));
+  Points saved;
+  CHECK(srf_engine::read_ply((folder / "surface.ply").string(), saved, colors));
+  CHECK(saved.size() >= off.size());
+  CHECK_EQ(0, near(saved, 2.03, 0.0, 0.3) + near(saved, 1.2, 0.0, 0.0));
+  std::filesystem::remove_all(folder);
+  context.parameters().set("cartographer", "fill_holes_3d", std::string("none"));
+  CHECK_EQ(off.size(), latest().size());
+}
+
+namespace {
+void write_map(const std::filesystem::path& folder, int width, int height, double x0, double y0, const std::string& pixels) {  // map_saver 의 꼴, 0.05 m 칸
+  std::filesystem::create_directories(folder);
+  std::ofstream(folder / "map.pgm", std::ios::binary) << "P5\n# CREATOR: srf map_saver 0.050 m/pix\n" << width << " " << height << "\n255\n" << pixels;
+  std::ofstream(folder / "map.yaml") << "image: map.pgm\nmode: trinary\nresolution: 0.05\norigin: [" << x0 << ", " << y0 << ", 0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n";
+}
+std::string read_pixels(const std::filesystem::path& folder, std::size_t count) {
+  std::ifstream in(folder / "map.pgm", std::ios::binary);
+  const std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return all.size() < count ? std::string() : all.substr(all.size() - count);
+}
+}  // namespace
+
+SRF_TEST(squash_into_map_decides_only_unknown_cells_by_the_height_of_the_faces) {
+  const auto folder = std::filesystem::temp_directory_path() / "srf_cartographer_squash_test";
+  constexpr char U = static_cast<char>(205), F = static_cast<char>(254), W = 0;
+  // 10 × 4 칸, 원점 (1, 2). 아래 (y 작은) 줄이 그림의 마지막 줄. 둘째 줄 (y 2.05–2.10) 에 본 빈 칸 · 본 벽을 하나씩
+  std::string pixels(40, U);
+  pixels[2 * 10 + 2] = F, pixels[2 * 10 + 3] = W;
+  write_map(folder, 10, 4, 1.0, 2.0, pixels);
+  srf_cartographer::MapMesh mesh;
+  const auto quad = [&mesh](std::array<float, 3> a, std::array<float, 3> b, std::array<float, 3> c, std::array<float, 3> d) {
+    const auto n = static_cast<std::uint32_t>(mesh.vertices.size());
+    for (const auto& p : {a, b, c, d}) mesh.vertices.push_back(p), mesh.colors.push_back({0, 0, 0});
+    mesh.faces.triangles.push_back({n, n + 1, n + 2}), mesh.faces.triangles.push_back({n, n + 2, n + 3});
+  };
+  quad({1.01F, 2.01F, 0.02F}, {1.39F, 2.01F, 0.02F}, {1.39F, 2.09F, 0.02F}, {1.01F, 2.09F, 0.02F});  // 바닥: x 0–7 칸, y 0–1 칸
+  quad({1.21F, 2.01F, 0.7F}, {1.29F, 2.01F, 0.7F}, {1.29F, 2.09F, 0.7F}, {1.21F, 2.09F, 0.7F});      // 그 위 책상: x 4–5 칸
+  quad({1.31F, 2.01F, 0.0F}, {1.39F, 2.01F, 0.3F}, {1.39F, 2.09F, 0.3F}, {1.31F, 2.09F, 0.0F});      // 비탈: x 6–7 칸 (0 → 0.3 m)
+  quad({1.01F, 2.11F, 2.5F}, {1.49F, 2.11F, 2.5F}, {1.49F, 2.19F, 2.5F}, {1.01F, 2.19F, 2.5F});      // 천장뿐인 곳: 모름 그대로
+  quad({1.41F, 2.01F, -0.6F}, {1.49F, 2.01F, -0.6F}, {1.49F, 2.09F, -0.6F}, {1.41F, 2.09F, -0.6F});  // 바닥보다 훨씬 아래: 바닥이 아니다
+  const auto cells = srf_cartographer::squash_into_map((folder / "map.yaml").string(), mesh, 0.1, 2.0);
+  std::string wanted = pixels;
+  for (const int row : {2, 3})
+    for (int x = 0; x < 8; ++x)
+      if (char& p = wanted[static_cast<std::size_t>(row * 10 + x)]; p == U) p = x < 4 ? F : W;
+  CHECK(read_pixels(folder, 40) == wanted);
+  CHECK_EQ(std::size_t{6}, cells.floor);
+  CHECK_EQ(std::size_t{8}, cells.objects);
+  std::ofstream(folder / "map.pgm") << "P5\n10 4\n255\nshort";
+  CHECK_THROWS_AS(srf_cartographer::squash_into_map((folder / "map.yaml").string(), mesh, 0.1, 2.0), std::runtime_error);
+  std::filesystem::remove_all(folder);
+}
+
+SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메라 (높이 1.2 m · 15° 숙임) 로 벽을 보며 옆으로 걷는다 → 저장한 장마다의 점을 그 자세로 놓으면 벽 위
+  namespace math = srf_engine::math;
+  using srf_engine::msgs::Vector3;
+  const auto walk = [](double memory_mb, const std::string& fill, const std::filesystem::path& folder, std::vector<srf_engine::KeyframeCloud>& back) {
+    auto time = std::make_shared<srf_engine::SimulatedTimeSource>(100.0);
+    srf_engine::Context::Options options;
+    options.time_source = time;
+    srf_engine::Context context(options);
+    srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
+                                                                             {"points_max_height", 2.0}, {"points_max_range", 5.0}, {"map_mesh_memory_mb", memory_mb}, {"fill_holes_3d", fill}, {"fill_holes_2d", std::string(fill == "none" ? "none" : "surface")}});
+    srf_engine::Node client(context, "cartographer_client");
+    srf_tf::TransformBroadcaster broadcaster(client);
+    srf_engine::msgs::Transform mount;
+    mount.translation = {0.05, 0.0, 1.2};
+    mount.rotation = math::multiply(math::from_rpy(0.0, 0.26, 0.0), math::from_rpy(-math::kPi / 2, 0.0, -math::kPi / 2));
+    for (int i = 0; i < 20; ++i) {
+      const double stamp = 100.0 + 0.2 * i, y = 0.06 * i;
+      time->set(stamp);
+      srf_engine::msgs::TransformStamped tf;
+      tf.header = srf_engine::msgs::Header{stamp, "odom"};
+      tf.child_frame_id = "base_footprint";
+      tf.transform.translation.y = y;
+      tf.transform.rotation.w = 1.0;
+      broadcaster.send_transform(tf);
+      auto camera = tf;
+      camera.header.frame_id = "base_footprint", camera.child_frame_id = "camera", camera.transform = mount;
+      broadcaster.send_transform(camera);
+      const auto camera_from_odom = math::inverse(math::compose(tf.transform, mount));
+      std::vector<std::array<float, 3>> points;
+      std::vector<std::array<std::uint8_t, 3>> colors;
+      const auto see = [&](double px, double py, double pz) {
+        const auto q = math::apply(camera_from_odom, Vector3{px, py, pz});
+        points.push_back({static_cast<float>(q.x), static_cast<float>(q.y), static_cast<float>(q.z)});
+        colors.push_back({static_cast<std::uint8_t>(40 + 80 * pz), 9, 9});
+      };
+      for (double a = -1.0; a <= 1.0; a += 0.02)
+        for (double z = 0.2; z <= 1.8; z += 0.02)
+          if (std::hypot(a, z - 1.0) > 0.1) see(2.03, 0.5 + a, z);  // 벽, 가운데에 지름 0.2 m 의 구멍
+      for (double z = 0.2; z <= 1.8; z += 0.02) see(1.5, 1.1, z), see(1.5, -0.1, z);  // 기둥 둘 (옆으로 밀림을 잡는다)
+      points.push_back({0.0F, 0.0F, 9.0F}), colors.push_back({1, 1, 1});  // points_max_range 밖
+      client.publish("points", srf_engine::make_cloud(points, colors, "camera", stamp));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::filesystem::create_directories(folder);
+    const auto file = folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME;
+    std::ofstream(file) << "앞 지도의 것";
+    write_map(folder, 60, 60, 0.0, -1.0, std::string(3600, static_cast<char>(205)));  // map_saver 가 먼저 적은 지도 (다 모름)
+    CHECK(srf_engine::write_ply((folder / "surface.ply").string(), srf_engine::make_cloud({{9, 9, 9}, {8, 9, 9}, {9, 8, 9}}, {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}}, "map", 0.0), {{{0, 1, 2}}, 0}));  // 앞 지도의 면
+    CHECK((client.call_service<srf_engine::msgs::String, srf_engine::msgs::Bool>("cartographer/write_state", srf_engine::msgs::String{(folder / "slam_state.bin").string()}).data));
+    for (int i = 0; i < 600 && memory_mb > 0.0; ++i) {  // 면은 뒤에서 만든다
+      srf_engine::PlyMesh mesh;
+      std::vector<std::array<float, 3>> p;
+      std::vector<std::array<std::uint8_t, 3>> c;
+      if (srf_engine::read_ply((folder / "surface.ply").string(), p, c, &mesh) && !mesh.triangles.empty()) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    back.clear();
+    if (std::filesystem::exists(file)) srf_engine::read_keyframe_clouds(file.string(), [&](srf_engine::KeyframeCloud&& c, std::size_t) {
+        back.push_back(std::move(c));
+        return true;
+      });
+  };
+  const auto folder = std::filesystem::temp_directory_path() / "srf_cartographer_clouds_test";
+  std::vector<srf_engine::KeyframeCloud> all, few;
+  walk(50.0, "none", folder, all);
+  CHECK(all.size() >= 15U && all.size() <= 20U);
+  double worst = 0.0, highest = 0.0, bytes = static_cast<double>(std::filesystem::file_size(folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME));
+  for (const auto& shot : all) {
+    CHECK(shot.angle_step > 0.0F && shot.points.size() > 1000U);
+    CHECK_NEAR(1.2, shot.map_from_sensor.translation.z, 1e-6);
+    for (const auto& p : shot.points) {
+      const auto q = math::apply(shot.map_from_sensor, Vector3{p[0], p[1], p[2]});
+      worst = std::max(worst, std::min(std::abs(q.x - 2.03), std::abs(q.x - 1.5))), highest = std::max(highest, q.z);
+    }
+  }
+  CHECK(worst < 0.03);  // 매칭이 자세를 조금 옮긴 만큼
+  CHECK_NEAR(1.8, highest, 0.03);
+  // surface.ply 의 면: 벽 (2 × 1.6 m) 위에 있고 넓이가 맞다. 점만 읽는 쪽 (costmap 에 가는 것) 은 면의 꼭짓점을 안 받는다
+  struct Faces {
+    double seen = 0.0, filled = 0.0, off = 0.0;  // 본 넓이 · 채운 넓이 (m²) · 벽에서 가장 먼 꼭짓점 (m)
+    std::size_t points = 0;
+  };
+  const auto faces = [&folder] {
+    Faces out;
+    std::vector<std::array<float, 3>> v;
+    std::vector<std::array<std::uint8_t, 3>> colors;
+    srf_engine::PlyMesh mesh;
+    CHECK(srf_engine::read_ply((folder / "surface.ply").string(), v, colors));
+    out.points = v.size();
+    CHECK(srf_engine::read_ply((folder / "surface.ply").string(), v, colors, &mesh));
+    for (std::size_t i = 0; i < mesh.triangles.size(); ++i) {
+      const auto &a = v[mesh.triangles[i][0]], &b = v[mesh.triangles[i][1]], &c = v[mesh.triangles[i][2]];
+      if (a[0] < 1.8F) continue;  // 기둥
+      (i < mesh.triangles.size() - mesh.filled ? out.seen : out.filled) += 0.5 * std::abs((b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]));
+      out.off = std::max<double>(out.off, std::abs(a[0] - 2.03F));
+    }
+    return out;
+  };
+  const auto open = faces();
+  CHECK_EQ(std::size_t{0}, open.points);  // map_surface_topic 을 안 켰다
+  CHECK(open.seen > 2.4 && open.seen < 3.6);
+  CHECK(open.off < 0.04);
+  CHECK_EQ(0.0, open.filled);
+  const auto column = [&folder](double x, double y) { return static_cast<unsigned char>(read_pixels(folder, 3600)[static_cast<std::size_t>((59 - static_cast<int>((y + 1.0) / 0.05)) * 60 + static_cast<int>(x / 0.05))]); };
+  CHECK_EQ(205, static_cast<int>(column(2.03, 0.8)));  // fill_holes_2d 가 none: 모름 그대로
+  walk(50.0, "0.3", folder, few);
+  const auto patched = faces();
+  CHECK(patched.filled > 0.015 && patched.filled < 0.06);  // 지름 0.2 m 의 원 = 0.031 m²
+  CHECK_NEAR(open.seen, patched.seen, 0.05);
+  CHECK_EQ(std::size_t{0}, patched.points);
+  CHECK_EQ(0, static_cast<int>(column(2.03, 0.8)));    // surface: 벽의 면이 있는 칸은 벽
+  CHECK_EQ(205, static_cast<int>(column(1.0, 0.5)));   // 면이 없는 칸은 모름
+  {  // 면을 만들다 앱이 꺼진 지도 (재료는 있고 면이 없다): 불러올 때 다시 만든다. 도중에 끄면 바로 꺼지고 반쯤 적힌 것이 안 남는다
+    std::filesystem::remove(folder / "surface.ply");
+    srf_engine::Context context;
+    srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"mode", std::string("idle")}, {"map_mesh_memory_mb", 50.0}});
+    srf_engine::Node client(context, "cartographer_client");
+    const auto load = [&] { return client.call_service<srf_engine::msgs::String, srf_engine::msgs::Bool>("cartographer/load_state", srf_engine::msgs::String{(folder / "slam_state.bin").string()}).data; };
+    CHECK(load());
+    for (int i = 0; i < 600 && !srf_engine::ply_has_faces((folder / "surface.ply").string()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(faces().seen > 2.4);
+    std::filesystem::remove(folder / "surface.ply");
+    const auto start = std::chrono::steady_clock::now();
+    { srf_cartographer::MapMeshJob job({folder, 0.004, 0.0, std::nullopt, "map"}); }  // 켜자마자 끈다
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(4));
+    CHECK(!std::filesystem::exists(folder / "surface.ply") && !std::filesystem::exists(folder / "surface.ply.tmp"));
+  }
+  walk(0.4 * bytes * 1e-6, "none", folder, few);  // 상한: 덜 움직인 장부터 솎아 처음과 끝이 다 남는다
+  CHECK(few.size() >= 3U && few.size() < all.size() * 2 / 3);
+  if (!few.empty()) CHECK(few.back().map_from_sensor.translation.y - few.front().map_from_sensor.translation.y > 0.8);
+  walk(0.0, "none", folder, few);  // 끔: 아무것도 안 쓰고, 덮어쓴 앞 지도의 재료도 남기지 않는다
+  CHECK(!std::filesystem::exists(folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME));
+  std::filesystem::remove_all(folder);
 }

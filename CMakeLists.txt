@@ -37,11 +37,33 @@ if(NOT TARGET srf_tf::srf_tf)
   endif()
 endif()
 
+# srf_point_cloud_reconstruction (TSDF + mesher: the mesh written into surface.ply on save): from the parent project, or a checkout next to this repo.
+if(NOT TARGET srf_point_cloud_reconstruction::srf_point_cloud_reconstruction)
+  set(SRF_POINT_CLOUD_RECONSTRUCTION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../srf-point-cloud-reconstruction" CACHE PATH "srf-point-cloud-reconstruction checkout (fetched from GitHub when missing)")
+  if(EXISTS "${SRF_POINT_CLOUD_RECONSTRUCTION_DIR}/CMakeLists.txt")
+    add_subdirectory(${SRF_POINT_CLOUD_RECONSTRUCTION_DIR} srf_point_cloud_reconstruction_build)
+  else()
+    include(FetchContent)
+    FetchContent_Declare(srf_point_cloud_reconstruction GIT_REPOSITORY https://github.com/dooboostore-robotics/srf-point-cloud-reconstruction.git GIT_TAG main GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(srf_point_cloud_reconstruction)
+  endif()
+endif()
+
 option(SRF_CARTOGRAPHER_BUILD_TESTS "Build srf_cartographer tests" ${_srf_cartographer_tests_default})
 
 # 2D SLAM in the style of cartographer_ros: scan matching against a probability grid, map -> odom TF, mapping / localization modes.
 add_library(srf_cartographer STATIC
   src/nodes/cartographer_node.cpp
+  src/hole_filling.cpp
+  src/map_mesh.cpp
+  src/plugins/builtin_plugins.cpp
+  src/plugins/loop_closers.cpp
+  src/plugins/matchers.cpp
+  src/plugins/matcher_opencl.cpp  # GPU matcher — compiled only when srf_engine has OpenCL (SRF_ENGINE_HAS_OPENCL)
+  src/plugins/refiners.cpp
+  src/plugins/samplers.cpp
+  src/plugins/submaps.cpp
+  src/place_recognition.cpp
   src/pose_graph.cpp
   src/probability_grid.cpp
   src/scan_matcher.cpp
@@ -51,7 +73,7 @@ add_library(srf_cartographer::srf_cartographer ALIAS srf_cartographer)
 target_include_directories(srf_cartographer PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_link_libraries(srf_cartographer PUBLIC srf_engine::srf_engine srf_tf::srf_tf)
+target_link_libraries(srf_cartographer PUBLIC srf_engine::srf_engine srf_tf::srf_tf PRIVATE srf_point_cloud_reconstruction::srf_point_cloud_reconstruction)
 target_compile_options(srf_cartographer PRIVATE -Wall -Wextra -Wpedantic)
 
 if(SRF_CARTOGRAPHER_BUILD_TESTS)

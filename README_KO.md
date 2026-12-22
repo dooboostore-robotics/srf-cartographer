@@ -9,18 +9,19 @@
 
 ## 빌드
 
-srf-engine 과 srf-tf 를 이 repo 옆에 둔다(또는 `-DSRF_ENGINE_DIR=` / `-DSRF_TF_DIR=` 을 넘긴다. 없으면 GitHub 에서 한 번 받아 온다):
+srf-engine, srf-tf, srf-point-cloud-reconstruction 을 이 repo 옆에 둔다(또는 `-DSRF_ENGINE_DIR=` / `-DSRF_TF_DIR=` / `-DSRF_POINT_CLOUD_RECONSTRUCTION_DIR=` 을 넘긴다. 없으면 GitHub 에서 한 번 받아 온다):
 
 ```bash
 git clone https://github.com/dooboostore-robotics/srf-engine.git
 git clone https://github.com/dooboostore-robotics/srf-tf.git
+git clone https://github.com/dooboostore-robotics/srf-point-cloud-reconstruction.git   # 저장하는 지도의 면을 이 라이브러리의 TSDF · 메셔로 만든다
 git clone https://github.com/dooboostore-robotics/srf-cartographer.git && cd srf-cartographer
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4
 ctest --test-dir build --output-on-failure      # srf_cartographer_tests
 ```
 
-내 프로젝트에서는 srf-engine 과 srf-tf 다음에:
+내 프로젝트에서는 srf-engine 과 srf-tf (srf-point-cloud-reconstruction 을 직접 더하면 그것도) 다음에:
 
 ```cmake
 add_subdirectory(../srf-cartographer srf_cartographer)
@@ -100,6 +101,9 @@ flowchart TD
 - 각 셀은 "벽일 확률"을 **log-odds** 로 쌓는다. ray 가 지나가는 셀은 −0.4(빈 쪽으로), 끝점 셀은 +0.85(벽 쪽으로)를 받고, 값은 −2.0 ~ 3.5 로 제한한다.
 - 셀은 필요할 때만 만든다. 모르는 셀의 확률은 0.5 다.
 - map 메시지로 publish 할 때는 건드린 셀을 모두 담는 가장 작은 직사각형으로 잘라 확률 0~100(모르면 −1)으로 바꾼다.
+- **모름 칸 정하기 (`fill_holes_2d`, 기본 끔, 보는 용도로만)**, 두 가지다. **지름(m)**: 이어진 모름 칸의 덩어리 가운데, 둘레가 모두 빈 칸(50 미만)이고 그것을 담는 원이 준 지름보다 작은 것을 빈 칸(0)으로 낸다. 벽 쪽 칸에 모서리로라도 닿거나 지도 가장자리에 닿은 덩어리는 모름으로 남고, 벽의 끊긴 틈은 잇지 않는다. 내는 `map` 만 바뀐다: 맞추기 · 묶음(submap) · loop 는 이것을 보지 않는다. **저장한 지도에는 채운 칸이 들어간다**(map_saver 는 받은 `map` 을 적는다). 그 지도에서 위치를 잡을 때도 쓰인다.
+  - **`surface`**: *저장하는* 지도의 모름 칸을, 저장할 때 만드는 면으로 정한다(`fill_holes_3d` 와 `map_mesh_memory_mb` 가 켜져 있어야 한다). 구름을 바닥에 눌러 담는 규칙 그대로다: `points_min_height` ~ `points_max_height` 에 면이 있으면 벽, 바닥 높이의 면만 있으면 빈 칸, 면이 없으면 모름 그대로. 본 칸은 바꾸지 않는다. 실시간 `map` · 맞추기 · loop 에는 안 들어간다. 면이 다 된 뒤에 `map.pgm` 을 고쳐 쓰므로, 그 전에 불러온 지도는 다시 불러와야 한다.
+  - **켜기 전에**: 로봇이 이 지도로 길을 찾게 하지 않는다. 시뮬 교실(씨 둘, 참 자세)에서 `surface` 가 새로 빈 칸이라고 한 칸 가운데 정말 빈 것은 `fill_holes_3d: full` 에서 62–80 %, `0.3` 에서 78 % 였다. 카메라가 빈 칸으로 본 칸은 85 %, 지름 0.3 방식은 45–51 % 였다. 물건이라고 한 칸은 55–62 %(`full`) · 95 %(`0.3`) 가 물건이었다. 실물 손 녹화에서는 지름(30 cm 미만)으로 채운 칸의 66 % 위에 물체가 있었다.
 - 저장된 지도(`OccupancyGrid`)를 받으면 셀 값(0~100)을 확률(0.01~0.99 로 제한) → log-odds 로 바꿔 grid 를 만든다. **지도 origin 의 회전은 무시한다.**
 
 ### 2. Scan matching
@@ -108,7 +112,7 @@ flowchart TD
 
 - 세 번에 걸쳐 점점 촘촘하게: (5 cm, 0.025 rad) → (1.25 cm, 0.00625 rad) → (3 mm, 0.0015 rad). 첫 단계는 `±linear_search_window` 와 `±angular_search_window` 를 덮고, 그다음 단계는 이전 단계 step 의 절반 범위만 덮는다.
 - Score = 점 위치에서의 벽 확률 평균(bilinear interpolation).
-- **delta cost**: `translation_delta_cost_weight`(wt)나 `rotation_delta_cost_weight`(wr)가 0 보다 크면 score 에 `exp(−(wt·translation² + wr·rotation²))` 을 곱한다. 예측 pose 에서 멀어질수록 score 가 낮아지므로, 지도에 없는 사람이나 물체에서 나온 몇 개의 점이 pose 를 옆으로 끌고 가지 못한다.
+- **delta cost**: `matcher.translation_delta_cost_weight`(wt)나 `matcher.rotation_delta_cost_weight`(wr)가 0 보다 크면 score 에 `exp(−(wt·translation² + wr·rotation²))` 을 곱한다. 예측 pose 에서 멀어질수록 score 가 낮아지므로, 지도에 없는 사람이나 물체에서 나온 몇 개의 점이 pose 를 옆으로 끌고 가지 못한다.
 - scan 점은 `num_matching_points` 개 정도로 고르게 솎아 낸다(속도 때문).
 - score 가 `min_score` 보다 낮으면 그 매칭은 버리고(`rejected()` 증가) odometry 예측을 그대로 믿는다.
 
@@ -160,7 +164,13 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 
 - `mapping` 중, 매칭에 섞인 클라우드를 지도에 넣을 때 (`motion_filter` 만큼 움직였을 때) 그 3D 점을 `map` 좌표에 쌓는다. 높이 구간과 무관하게 `points_min_range` · 제외 영역만 거른다. `map_surface_save_resolution` 칸마다 한 점 (마지막 것), 색이 없으면 회색.
 - 낼 때는 `map_surface_resolution` 칸으로 줄인다. `points_min_height` ~ `points_max_height` 높이의 점은 2D 격자가 벽 (확률 > 0.65) 인 칸 것만 낸다 (`surface.ply` 도 같다).
-- 쌓은 점은 나중의 자세 보정으로 옮기지 않고, 치운 물건도 지우지 않는다. `mode` 를 바꾸면 모두 버리고 빈 구름을 낸다.
+- loop 를 닫으면 쌓은 점도 그것을 넣은 keyframe 이 옮겨진 만큼 옮긴다. 치운 물건은 지우지 않는다. `mode` 를 바꾸면 모두 버리고 빈 구름을 낸다.
+- **작은 구멍 채우기 (`fill_holes_3d`, 기본 끔)**: 숫자(지름 m)를 주면 내는 구름에서 평평한 면 안의 빈자리를 같은 간격의 점으로 메운다. 색은 둘레의 점에서 번진다. 바깥으로 트인 자리, 물체 사이 틈, 면이 아닌 어수선한 곳, 두 칸 이하의 틈은 그대로 둔다. `points_min_height` ~ `points_max_height` 에서는 내는 2D 지도가 벽인 칸에만 더하고 그 위로는 더하지 않으므로 2D costmap 에 새 장애물이 안 생긴다(3D costmap 은 그 벽 칸 안의 높이 층이 더 찰 수 있다). `surface.ply` 에는 이 점이 안 들어간다. `full` 은 점을 채우지 않는다: 점만 보고는 못 본 곳과 통로를 가를 수 없다. 아래의 면만 채운다. PC 에서 4만 8천 점 29 ms, 28만 7천 점 151 ms 가 걸리고 많아야 2 초에 한 번 돈다.
+- **면 (`map_mesh_memory_mb`, 기본 끔)**: `mapping` 중 keyframe 마다의 구름을 6 자유도 센서 자세와 함께 메모리에 갖고 있는다. 보는 방향마다 가장 가까운 점 하나로 솎는다(keyframe 하나에 약 90 KB). 지도를 저장할 때 `write_state` 가 loop 까지 고친 자세와 함께 `keyframe_clouds.bin` 으로 적고(93 초 걸은 녹화에서 40 MB) 답한다. 그 뒤 이 파일로 srf-point-cloud-reconstruction 이 CPU 에서 면을 만들어 `surface.ply` 에 더한다: 칸은 `map_surface_resolution`, 깊이는 4 m 까지, 구멍은 `fill_holes_3d` 대로 채운다. 채운 면에는 `property uchar filled` = 1 이 붙는다.
+  - CPU 코어의 절반만, 낮은 우선순위로 돈다(리눅스): 지도와 주행이 먼저다. 위의 93 초 녹화가 PC 코어 하나로 2 cm 칸 40 초, 3 cm 21 초, 5 cm 10 초(`full` 은 12 초) 걸렸다. Raspberry Pi 는 그 몇 배로 본다(재지 않았다). 거기서는 5 cm 를 쓴다.
+  - 진행과 결과는 `diagnostics` 의 `<노드>: map_mesh` (`state` building · done · failed, `percent`, `map`). 파일은 다 된 뒤에만 바꿔 끼운다. 그 전에 App 이 꺼지면 점과 `keyframe_clouds.bin` 이 남고, 그 지도를 다시 불러올 때(`load_state`) 면을 처음부터 만든다.
+  - 면의 꼭짓점은 지도의 점이 아니다: 점을 읽는 쪽(map_server 의 `map_surface_loaded`, 그것을 쓰는 costmap)은 건너뛴다. 다른 프로그램에는 표준 PLY 메시다.
+  - 메모리 상한을 넘으면 덜 움직인 keyframe 부터 버린다. 저장하기 전에는 디스크에 아무것도 쓰지 않는다. 면은 깊이 카메라만 만든다: 360° 라이다의 구름은 재료로 남지만 면은 안 만든다. 벽 높이에 아무것도 안 보이는 장은 keyframe 이 아니라서 그 자리는 빈다.
 - 저장은 `write_state`, 불러오기 · 표시는 [srf-map](https://github.com/dooboostore-robotics/srf-map#readme) 의 map_server (`map_surface_loaded`).
 
 ## 인터페이스
@@ -179,6 +189,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | 출력 | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
 | 출력 | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | mapping 모드에서만 |
 | 출력 | `slam_status` | `std_msgs/String` | `QOS_LATCHED` | 현재 모드 |
+| 출력 | `map_path` | `nav_msgs/Path` | `QOS_LATCHED` | 마지막 loop 로 고친 keyframe 자세들(`map_frame` 에서 본 `tracking_frame`, 자세마다 그 구름 · 스캔의 시각). rtabmap 의 `mapPath` 와 같은 뜻이다. loop 를 닫을 때만 내고, 새 지도를 시작하면 빈 것을 낸다. srf-point-cloud-reconstruction 이 이것으로 3D 지도를 다시 쌓는다. `enable_map_path` 로 끈다 |
 | 출력 | `map_surface_topic` 값 | `sensor_msgs/PointCloud2` (xyz rgb, `map_frame`) | `QOS_LATCHED` | 3D 지도. 바뀌었을 때만, 2 s 이상 간격. `""` 이면 없음 |
 
 ### Parameter
@@ -192,43 +203,83 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `points_topic` | string | `"points"` | | 생성할 때만 읽음 (읽기 전용). `""` 이면 lidar 만 쓴다 |
 | `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | 쓰는 클라우드 점의 높이 구간(m, `odom` z). 아래는 바닥, 위는 로봇이 밑으로 지나가는 것 |
 | `body_clear_radius` | double | `0.0` | 0 ≤ x < 2 | 지도를 만들 때 로봇 둘레 이 반경(m)을 빈 칸으로(0 = 안 함). 발밑을 못 보는 센서(카메라)만 쓰는 로봇: 안 그러면 지나온 길이 모름으로 남는다 |
-| `visual_topic` | string | `""` | | 읽기 전용. 시각 주행거리계: 색 점 구름 (x y z rgb, 센서가 낸 그대로). 두 장에서 같은 곳 (특징점) 을 찾아 그 사이 움직임을 구하고, odom 과 다른 만큼 map → odom 을 바로 고친다 — odom 이 틀려도 돌 때 자세가 안 틀어진다. 비우면 끈다 (계산도 안 한다) |
+| `visual_topic` | string | `""` | | 읽기 전용. 시각 주행거리계: 색 점 구름 (x y z rgb, 센서가 낸 그대로. rgb 0 인 점은 색이 없는 점이라 뺀다). 두 장에서 같은 곳 (특징점) 을 찾아 그 사이 움직임을 구하고, odom 과 다른 만큼 map → odom 을 바로 고친다 — odom 이 틀려도 돌 때 자세가 안 틀어진다. 비우면 끈다 (계산도 안 한다) |
 | `wall_yaw_lock` | bool | `false` | | 벽 방향으로 방향을 잡는다: 지도의 벽 방향(90° 마다 같다)에서 지금 보이는 벽 방향을 뺀 것. 돌아도 오차가 안 쌓인다 — 직각 벽이 있는 실내 · 시야가 좁은 센서용. 예상 방향과 8° 넘게 다르면 안 쓴다 |
-| `points_self_filter_padding` | double | `0.0` | 0 ≤ x < 0.5 | 자기 몸에 찍힌 클라우드 점을 버린다: URDF 링크마다 충돌 모양 (`robot_description`) 을 이만큼 (m) 부풀려 그 시각의 TF 로 놓는다 — 팔 · 그리퍼 포함. `0` = 끈다. `package_path` (읽기 전용) 는 `package://` 메시를 찾는 폴더 |
+| `points_self_filter_padding` | double | `0.0` | 0 ≤ x < 0.5 | 자기 몸에 찍힌 클라우드 점을 버린다: URDF 링크마다 충돌 모양 (`robot_description`) 을 이만큼 (m) 부풀려 그 시각의 TF 로 놓는다 — 팔 · 그리퍼 포함. `0` = 끈다. `package://` 메시는 App 의 `context.packages()` (`Context::Options::packages`) 로 찾는다 |
 | `points_exclude_boxes` | string | `""` | | 클라우드에서 뺄 영역 (자기 몸 · 사용자가 정한 곳): TF 프레임에 붙은 상자라 팔 · 그리퍼 링크에 달면 같이 따라간다. 꼴 `프레임:가운데x,y,z,크기x,y,z;프레임:…` (그 프레임 좌표, m), 예) `end_effector_link:0,0,0,0.16,0.16,0.08;base_link:0,0,0.1,0.4,0.35,0.3`. 시각 주행거리계도 그 안에서는 특징점을 안 뽑는다 |
 | `points_min_range` | double | `0.0` | ≥ 0 | 센서에서 이보다 가까운 클라우드 점은 버린다 (자기 팔 · 그리퍼, 깊이 카메라 최소 거리 안쪽의 노이즈). `points_topic` 에 자기 몸을 뺀 구름이 아니라 센서가 낸 구름을 그대로 줄 때 쓴다 |
 | `points_max_range` | double | `0.0` | ≥ 0 | 센서에서 이보다 먼 클라우드 점은 버린다 (0 = 상한 없음). 깊이 카메라의 먼 잡음 (유리 · 반사 바닥) 은 벽 너머까지 빈칸 줄무늬를 긋는다 |
+| `transform_timeout` | double | `0.0` | 0 – 1 | 구름 시각의 odom 자세를 이만큼 (s) 기다린다 (`slam_toolbox` 와 같다). odom 을 같은 구름으로 구할 때 (ICP 오도메트리) 켠다: 구름이 먼저 오므로 안 기다리면 앞 장의 자세로 그려지고 그 장의 영상 특징을 `VisualLoopCloser` 가 못 쓴다 |
+| `points_angle_increment` | double | `0.0` | 0 ≤ x < 0.5 | 내는 지도를 센서마다 이 폭 (rad) 의 방향 칸에서 가장 가까운 클라우드 점만으로 그린다 — `pointcloud_to_laserscan` 과 같다 (0 = 다 그린다). 책상 윗면 · 먼 잡음이 넓게 칠해지지 않고 앞쪽 윤곽만 선으로 남는다. 지도를 만드는 동안 맞추기 · loop 는 모든 점을 쓰고, 그 지도에서 위치를 잡을 때는 가까운 점만 쓴다. 다음 새 지도부터 적용 |
 | `points_floor_slope` | double | `0.0` | 0 ≤ x < 1 | 센서에서 1 m 멀어질 때마다 아래 높이를 이만큼 올린다(센서 기울기 오차의 tan). 살짝 기운 카메라는 먼 바닥이 떠 보여 벽으로 찍힌다 |
-| `package_path` | string | `""` | | 읽기 전용. `package://` 충돌 메시를 찾는 폴더 |
 | `map_surface_topic` | string | `""` | | 읽기 전용. 3D 지도 점 구름을 내는 토픽 (보통 `map_surface`). `""` = 3D 를 쌓지 않는다 |
 | `map_surface_resolution` | double | `0.02` | > 0 | `map_surface_topic` 으로 낼 때의 칸 (m, 실시간 화면 · costmap) |
 | `map_surface_save_resolution` | double | `0.005` | > 0 | 3D 점을 쌓는 칸 (m). `write_state` 때 `surface.ply` 도 이 밀도 |
+| `fill_holes_3d` | string | `"none"` | `none` · `full` · 0 보다 큰 지름(m)의 글 | 내는 3D 점과 저장할 때 만드는 면에서 이보다 작은 구멍을 채운다. `full` 은 면만 빈틈없이 닫고 점은 그대로 둔다. yaml 에서는 따옴표로: `"0.15"` |
+| `map_mesh_memory_mb` | double | `0.0` | ≥ 0 | 지도를 저장할 때 `surface.ply` 에 면까지 적는다(`keyframe_clouds.bin` 도). keyframe 의 구름을 메모리에 이만큼(MB)까지 갖고 있는다. `0` = 끔 |
+| `fill_holes_2d` | string | `"none"` | `none` · `surface` · 0 보다 큰 지름(m)의 글 | 보는 용도로만. 지름: 빈 칸으로만 둘러싸인 이보다 작은 모름을 내는 `map` (그래서 저장하는 지도도) 에서 빈 칸으로. `surface`: 저장하는 지도의 모름을 면의 높이로 정한다. `fill_holes_3d` 가 `none` 이면 거절한다. yaml 에서 숫자는 따옴표로: `"0.15"` |
 | `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
 | `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기. 바꾸면 타이머를 다시 만든다 |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기. 바꾸면 타이머를 다시 만든다 |
 | `linear_search_window` | double | `0.1` | > 0 | 평소 위치 탐색 창 ±(m) |
 | `angular_search_window` | double | `6°` (0.1047 rad) | > 0 | 평소 각도 탐색 창 ±(rad) |
-| `translation_delta_cost_weight` | double | `0.0` | ≥ 0 | 이동 페널티(0 = 없음) |
-| `rotation_delta_cost_weight` | double | `0.0` | ≥ 0 | 회전 페널티(0 = 없음) |
+| `relocalize_after_rejects` · `relocalize_linear_window` · `relocalize_angular_window` | int · double · double | `0` · `1.0` · `π` | ≥ 0 · > 0 · > 0 | 좁은 창 매칭이 이만큼 잇달아 버려지면 (놓쳤다) 이 창으로 한 번 넓게 다시 찾는다 (mapping · localization), `matcher.relocalization_device` 로. `0` = 안 한다 |
 | `min_score` | double | `0.55` | 0~1 | 이보다 낮은 매칭은 버림 |
 | `motion_filter_max_distance` | double | `0.05` | > 0 | 지도에 삽입하기 전 최소 이동 거리(m) |
 | `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | 지도에 삽입하기 전 최소 회전(rad) |
-| `loop_closure` | bool | `true` | | `mapping` 에서 keyframe 이 20 장 쌓이면, 지도에 넣을 때마다 keyframe 으로 남기고 loop 를 닫는다: `loop_min_travel` 넘게 떠났던 keyframe 의 `loop_search_radius` 안으로 돌아오면 최근 점을 그 둘레 옛 묶음들을 겹친 지도에 맞춰 보고 (±0.6 m, ±20°), `loop_min_score` 를 넘으면 2D 자세 그래프 (keyframe + 묶음) 를 풀어 묶음들을 새 자세로 다시 겹치고 3D 점을 그 keyframe 과 함께 옮긴다 (따로 도는 스레드) |
 | `submap_length` | double | `1.0` | ≥ 0 | 묶음 (submap) 하나의 길이 (m). keyframe 을 시간 순으로 묶어 묶음마다 자기 격자를 두고, 지도는 묶음들을 그 자세로 겹친 것 (층). loop 를 닫으면 묶음 통째로 옮긴다. 0 = keyframe 마다 마디 (RTAB-Map 식). 시뮬 비교: 1 m 가 가장 고르다 (0: 느리고 39 cm 실패 한 번 · 2 m: 작은 방에서 loop 를 늦게 닫는다) |
-| `loop_min_score` | double | `0.65` | (0, 1) | loop 매칭이 넘어야 하는 점수. 풀고 나서도 어긋난 loop (0.15 m 또는 5° 넘게) 는 버린다 |
-| `loop_search_radius` | double | `1.0` | > 0 | 옛 keyframe 에 이만큼 (m, 지금 추정 자세로) 가까워야 loop 를 찾아본다 |
-| `loop_min_travel` | double | `3.0` | > 0 | keyframe 을 떠나 이만큼 (m) 지나야 loop 후보가 된다 |
 | `num_matching_points` | int | `60` | > 0 | 매칭에 쓰는 점 개수(대략) |
 | `match_every` | int | `1` | ≥ 1 | N 번째 scan 마다 처리 |
 | `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 이면 바로 적용 |
 | `mode` | string | `"mapping"` | `idle`·`mapping`·`localization` | 실행 중 변경 가능 |
+| `sampler.plugin` · `matcher.plugin` · `loop.plugin` | string | 아래 플러그인 표의 기본 | 등록된 이름 | 읽기 전용: 켤 때 쓸 플러그인. 실행 중에는 `set_plugin` 서비스 |
+| `sampler.edge_fraction` · `sampler.edge_radius` | double | `0.5` · `0.15` | 0~1 · 0 < x < 2 | EdgeSampler: 모서리 점 몫 · 둘레를 볼 반경 (m) |
+| `matcher.translation_delta_cost_weight` · `matcher.rotation_delta_cost_weight` | double | `0.0` | ≥ 0 | CorrelativeScanMatcher: 이동 · 회전 페널티 (0 = 없음) |
+| `matcher.tracking_device` · `matcher.relocalization_device` | string | `"cpu"` · `"auto"` | `auto`·`cuda`·`gpu`·`mps`·`cpu` | CorrelativeScanMatcher, 읽기 전용: 후보 점수를 어느 장치로 매길지 (OpenCL, srf-engine `compute/opencl_device.hpp`. `auto` = cuda → gpu → mps → cpu, 안 되는 장치는 다음으로, 매칭 중 오류면 cpu). 자세 · 점수는 cpu 와 같다. **tracking** = 스캔마다 하는 좁은 창 따라가기 — cpu 가 빠르다 (점 60 개: cpu 0.6 ms · GPU 1.4 ms, 올리는 비용이 크다). **relocalization** = 지도 load · initialpose · 놓쳤을 때 넓게 다시 찾기 (2 m · π, 점 500 개쯤: cpu ≈ 21 s · RTX 5060 ≈ 27 ms). 어느 장치를 쓰는지 로그에 남긴다 |
+| `loop.synchronous` | bool | `false` | | 읽기 전용: loop 찾기를 뒤 스레드 대신 keyframe 을 넣은 매칭 스레드에서 바로 한다 — 같은 입력 → 같은 결과 (결정적 재생 벤치용). 찾는 동안 매칭이 늦어진다 |
+| `loop.min_score` | double | `0.65` | (0, 1) | SubmapLoopCloser · ScanContextLoopCloser · MapClosuresLoopCloser (같이 씀): loop 매칭이 넘어야 하는 점수. 풀고 나서도 어긋난 loop (0.15 m 또는 5° 넘게) 는 버린다. 예전 loop 와 어긋나면 점수가 높은 쪽을 믿는다 |
+| `loop.search_radius` | double | `1.0` | > 0 | SubmapLoopCloser: 옛 keyframe 에 이만큼 (m) 가까워야 loop 를 찾아본다 |
+| `loop.min_travel` | double | `3.0` | > 0 | SubmapLoopCloser · ScanContext · MapClosures (같이 씀): keyframe 을 떠나 이만큼 (m) 지나야 loop 후보가 된다 |
+| `loop.exclude_recent` | int | `100` | ≥ 0 | ScanContext · MapClosures: 최근 이만큼의 keyframe 은 후보가 아니다 (Scan Context 의 `NUM_EXCLUDE_RECENT` · keyframe 은 5 cm / 3° 마다) |
+| `loop.max_radius` | double | `8.0` | > 0 | ScanContext · MapClosures: descriptor 가 덮는 지역 지도 반지름 (m) (Scan Context 원문 80 m 는 실외 라이다 — 실내 깊이 카메라는 6 m 쯤) |
+| `loop.context_travel` | double | `3.0` | > 0 | ScanContext · MapClosures: keyframe 의 지역 지도 = 그 점 + 지나온 이만큼 (m) 의 keyframe 점 (깊이 카메라는 90° 쯤만 본다 — 둘러보며 몇 m 걸으면 360°) |
+| `loop.num_candidates` | int | `10` | > 0 | ScanContextLoopCloser: ring key 가 가까운 후보 수 (논문 10) |
+| `loop.num_rings` · `loop.num_sectors` | int | `20` · `60` | 1~200 · 4~720 | ScanContextLoopCloser: descriptor 크기 (논문 20 × 60 — sector 6° 가 매칭 전 yaw 해상도) |
+| `loop.sc_threshold` | double | `0.2` | (0, 1) | ScanContextLoopCloser: descriptor 거리 상한 (원문 코드 0.13 은 360° 라이다 높이 — 여기 칸은 지도 칸 수). 시뮬에서 맞는 자리 (0.003 ~ 0.14) 와 다른 자리 (0.086 까지 내려감) 가 겹친다 — 후보를 줄일 뿐, 막는 것은 아래 옮기는 양 한도 |
+| `loop.max_correction` · `loop.max_correction_angle` | double | `3.0` · `45°` (0.785 rad) | > 0 | ScanContext · MapClosures: 찾은 loop 하나가 지금 자세를 옮길 수 있는 최대 (고리 길이로 본 한도 0.5 m + 10 % · 10° + 1°/m 위에). 닮은 곳 (되풀이 문 · 같은 꼴로 마주 본 벽) 은 descriptor 문턱 · 매칭 점수도 넘는다 — 이것이 막는다 |
+| `loop.mc_resolution` | double | `0.05` | 0.02~1 | MapClosuresLoopCloser: BEV 밀도 영상 픽셀 (m). 원문 0.5 m 는 실외 — 실내는 0.1 m 도 모서리가 모자랐다 |
+| `loop.mc_density_threshold` | double | `0.05` | 0 ≤ x < 1 | MapClosuresLoopCloser: 정규화 밀도가 이보다 작은 칸은 버린다 (원문 기본) |
+| `loop.mc_hamming_threshold` | int | `50` | 1~255 | MapClosuresLoopCloser: descriptor 짝의 hamming 거리 상한 (원문 기본, 256 bit) |
+| `loop.mc_min_inliers` | int | `6` | ≥ 2 | MapClosuresLoopCloser: 매칭으로 확인하기 전 RANSAC inlier 하한 |
+
+### 플러그인 (갈아끼우기)
+
+srf-nav 의 planner · controller 와 같은 꼴: 자리마다 인터페이스 하나 (`include/srf_cartographer/plugins/plugin.hpp`), 이름 → 만드는 함수의 정적 registry. 생성자의 마지막 인자 `CartographerPlugins` (기본 `builtin_plugins()`) 에 `add` 하면 밖에서 만든 플러그인도 쓴다. 목록 · 바꾸기는 ROS 2 controller_manager 의 `list_controllers` · `switch_controller` 처럼 서비스 (`list_plugins` · `set_plugin`).
+
+| 자리 | 하는 일 | 든 것 (굵게 = 기본) |
+|---|---|---|
+| `sampler` | 매칭에 쓸 점 고르기 | **`srf_cartographer::UniformSampler`** (고르게) · `srf_cartographer::EdgeSampler` (모서리 먼저) |
+| `matcher` | 점을 지도에 맞추기 | **`srf_cartographer::CorrelativeScanMatcher`** |
+| `loop` | loop 찾기 · 자세 그래프 | **`srf_cartographer::SubmapLoopCloser`** (지금 추정 둘레) · `srf_cartographer::ScanContextLoopCloser` · `srf_cartographer::MapClosuresLoopCloser` (지도 전체에서 자리 알아보기 — 아래) · `srf_cartographer::NoLoopCloser` (끔) |
+
+#### 자리 알아보기 loop
+
+`SubmapLoopCloser` 는 지금 추정 둘레만 봐서 1 ~ 2 m / 20° 밀리면 그 자리를 못 찾는다. 두 자리 알아보기 loop 는 옛 keyframe **전체** 를 둘레 모양으로 찾는다.
+
+- keyframe 마다 **지역 지도**: 그 점 + 지나온 `loop.context_travel` m 의 keyframe 점 (그래프의 상대 자세), `loop.max_radius` 안, 지도 칸 · 높이 층마다 하나 — SC-LeGO-LOAM · KISS-SLAM 의 local map 처럼 (깊이 카메라 90° 로는 360° descriptor 가 안 된다). 후보는 `loop.exclude_recent` · `loop.min_travel` 보다 오래된 keyframe 을 0.2 m 마다 하나, descriptor 는 keyframe 마다 한 번 만들어 둔다.
+- **`ScanContextLoopCloser`** — Scan Context (G. Kim, A. Kim, IROS 2018 · 저자 코드 github.com/gisbi-kim/scancontext 로 식 확인). ring × sector 극좌표 칸 — 원문은 칸의 가장 높은 높이, keyframe 에는 층만 있어서 (지도 칸, 층) 수. ring key = ring 마다 찬 칸 비율, 가까운 `loop.num_candidates` 개만 모든 열 shift 의 열 cosine 거리 평균 (빈 열은 저자 코드처럼 빼고, 겹친 열이 ¼ 안 되면 안 맞음). 가장 좋은 shift 가 yaw. 원문과 다른 점: ring key · shift 를 다 잰다 (KD-tree · sector key 지름길 없음 — ring key 10 000 개 0.13 ms).
+- **`MapClosuresLoopCloser`** — MapClosures (S. Gupta 외, ICRA 2024 · github.com/PRBonn/MapClosures, KISS-SLAM 이 쓴다). 지역 지도의 BEV 밀도 영상 (픽셀마다 수 → (C − min)/(max − min) → 문턱 → × 255), ORB 특징, hamming 문턱 안의 가장 가까운 짝, RANSAC 2D 강체 (2 쌍 · 688 번 · inlier 3 px · inlier 로 다시 맞춤). 이 repo 는 OpenCV 를 안 쓰므로 ORB 를 논문대로 줄여 만들었다: FAST-9 (Rosten & Drummond 2006) · Harris 점수 · intensity centroid 방향 · 5×5 상자 합의 steered BRIEF 256 bit (Rublee 외 2011 — 무늬는 학습한 ORB 것이 아니라 BRIEF 의 무작위 G II) + MapClosures 의 self-similarity 거르기. 후보는 다 맞춰 본다 (원문은 HBST 나무). 실내 지도는 성겨 모서리가 적어 (시뮬: 지역 지도마다 5 ~ 20 개) Scan Context 보다 약하다.
+- 찾은 자리는 descriptor 가 준 자세 둘레를 상관 매칭으로 **확인**한다 (Scan Context: 같은 자리 · 그 yaw · ±0.5 m, MapClosures: RANSAC 자세 · ±0.3 m / 5°). 맞출 지도는 후보와 **시간으로** `loop.context_travel` 안의 옛 묶음 (자리로 고르면 밀린 다른 때의 묶음이 섞인다), 점은 최근 1 m, `loop.min_score` 이상. 옮기는 양은 0.5 m + 고리 길이의 10 % · 10° + 1°/m, 많아야 `loop.max_correction` · `loop.max_correction_angle` — 닮은 곳은 descriptor 문턱 · 매칭 점수를 넘는다 (시뮬: 12 m 떨어진 곳이 Scan Context 거리 0.086 · 점수 0.73) 그래서 이 한도가 막는다. 한도보다 큰 밀림은 안 닫는다. loop 이음 (옛 keyframe ↔ 지금, σ 3 cm / 1°) 은 SubmapLoopCloser 와 같은 그래프 · 문턱으로 푼다.
+- 시뮬 (단위 시험: 14 × 10 m 사무실 고리 한 바퀴 반 · 손에 든 카메라 ±75° 둘러보기 · 처음 자리에 왔을 때 밀림 2.35 m / 21.6°): SubmapLoopCloser 는 못 닫고, Scan Context 31 번 · MapClosures 19 번 닫아 모든 이음이 참 상대 자세와 10 cm / 2° 안 (처음 것: keyframe 21 ↔ 380 0.7 cm / 0.5°, 15 ↔ 375 3.4 cm / 0.3°). cpu 로 가장 긴 찾기 250 ms (Scan Context) · 158 ms (MapClosures) — 다른 빌드가 돌던 때 잰 것. 문 간격이 거의 같은 30 m 복도에서는 아무것도 안 닫는다 — 주로 옮기는 양 한도 덕. Scan Context 는 같은 자리를 가정한다: 0.67 m 옮기면 거리 0.6 — 그래서 후보를 0.2 m 마다. 찾기 시간은 대부분 cpu 매칭 확인 (±0.5 m 150 ms 쯤, ±1 m 1 초쯤) — loop 는 아직 GPU 매처 (`matcher.relocalization_device`) 를 안 쓴다. descriptor 찾기는 GPU 로 옮길 만하지 않다 (ring key 10 000 개 0.16 ms).
 
 ### Service
 
 | 이름 | 요청 → 응답 | 하는 일 |
 |------|-------------|---------|
-| `<node>/write_state` | `String` (파일 경로) → `Bool` | 쌓은 3D 점이 있으면 같은 폴더의 `surface.ply` 로 `map_surface_save_resolution` 밀도 그대로 쓴다. 그리고 영상 랜드마크 (`visual_topic` 이 쌓은 기준 장과 그 map 자세) 를 그 파일로 쓴다. 어느 쓰기든 실패하면 `false`. map_catalog 가 지도를 저장할 때 `<지도 폴더>/slam_state.bin` 으로 부른다 (map_saver 가 먼저 쓴 `surface.ply` 를 덮는다) |
+| `<node>/write_state` | `String` (파일 경로) → `Bool` | 쌓은 3D 점이 있으면 같은 폴더의 `surface.ply` 로 `map_surface_save_resolution` 밀도 그대로 쓴다. `map_mesh_memory_mb` 를 켰으면 `keyframe_clouds.bin` 도 쓰고 뒤에서 면을 만들기 시작한다(답은 면을 기다리지 않는다). 그리고 영상 랜드마크 (`visual_topic` 이 쌓은 기준 장과 그 map 자세) 를 그 파일로 쓴다. 어느 쓰기든 실패하면 `false`. map_catalog 가 지도를 저장할 때 `<지도 폴더>/slam_state.bin` 으로 부른다 (map_saver 가 먼저 쓴 `surface.ply` 를 덮는다) |
 | `<node>/load_state` | `String` (파일 경로) → `Bool` | 그 파일을 읽어 지도에 고정된 랜드마크로 둔다 — localization 중 그 곁을 지나면 (1 초에 한 번, 가까운 세 장) map 자세를 그 장에 맞춘다. 지도를 불러온 직후 벽이 안 보여도 자리가 잡힌다. 파일이 없으면 랜드마크 없이 간다 |
+| `<node>/list_plugins` | `String` (무시) → `String` (JSON) | 자리마다 지금 플러그인과 고를 수 있는 것: `{"sampler": {"current": "…", "available": [{"name": "…", "description": "…"}]}, "matcher": {…}, "loop": {…}}` |
+| `<node>/set_plugin` | `String` (`자리=이름`) → `String` (JSON) | 실행 중에 플러그인을 바꾼다 (지도 · keyframe 은 그대로): `{"ok": true}` 또는 `{"ok": false, "error": "…"}` |
 
 ### 카메라만 쓸 때 (시뮬에서 잰 값)
 
@@ -248,20 +299,20 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
     context, "cartographer_node",
     std::map<std::string, srf_engine::ParamValue>{
         {"mode", std::string("localization")},
-        {"translation_delta_cost_weight", 10.0},
-        {"rotation_delta_cost_weight", 10.0},
+        {"matcher.translation_delta_cost_weight", 10.0},
+        {"matcher.rotation_delta_cost_weight", 10.0},
     }));
 ```
 
 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 가 모드를 대신 바꿔 준다(`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). 직접 바꾸려면 `cartographer_node/set_parameters` 로 `mode` 를 바꾼다.
 
-상태: `mode()`, `slam_status()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_closures()`(이번 지도에서 닫은 loop 수).
+상태: `mode()`, `slam_status()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_stats()`(본 구름, 그 시각의 odom 이 없어 버린 구름, keyframe, 영상 특징이 있는 keyframe, 한 · 기다리는 · 버린 loop 찾기 — 1 초마다 `diagnostics` 에도 `<노드>: loop` 로), `loop_closures()`(이번 지도에서 닫은 loop 수).
 
 ## ROS 2 와 다른 점
 
-- loop closure 는 cartographer 보다 작다. keyframe 과 submap(`submap_length`)이 2D pose graph 를 이루고, 배경 스레드에서 작은 Gauss-Newton 최적화기(`src/pose_graph.cpp`)로 푼다. loop 후보는 지금 추정 자세 둘레(±0.6 m, ±20°)에서만 찾으므로, 쌓인 오차가 그보다 큰 loop 는 찾지 못한다. 전체 지도를 대상으로 한 전역 탐색은 없다. 넓은 곳에서 오래 달리면 loop 가 닫히지 않는 동안 지도가 휠 수 있다.
+- loop closure 는 cartographer 보다 작다. keyframe 과 submap(`submap_length`)이 2D pose graph 를 이루고, 배경 스레드에서 작은 Gauss-Newton 최적화기(`src/pose_graph.cpp`)로 푼다. 찾기가 밀리면 건너뛰지 않고 오래된 것부터 차례로 따라잡고(300 개까지), 영상 특징으로 찾는 것은 keyframe 마다, 나머지는 1 초마다 찾는다. SubmapLoopCloser 는 지금 추정 자세 둘레(±0.6 m, ±20°)에서만 찾으므로 쌓인 오차가 그보다 큰 loop 는 찾지 못한다. ScanContextLoopCloser · MapClosuresLoopCloser 는 자리 알아보기로 지도 전체에서 찾는다. 넓은 곳에서 오래 달리면 loop 가 닫히지 않는 동안 지도가 휠 수 있다.
 - cartographer_ros 에 없는 것: scan 과 함께(또는 단독으로) 매칭하는 깊이 카메라 점 구름, landmark 를 쓰는 카메라 시각 주행거리계, 3D 지도, `wall_yaw_lock`.
-- 설정은 Lua 파일이 아니라 node parameter 다. 일부 parameter 이름(`translation_delta_cost_weight`, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`)은 cartographer 와 뜻이 같다.
+- 설정은 Lua 파일이 아니라 node parameter 다. 일부 parameter 이름(`matcher.translation_delta_cost_weight` 의 끝 이름, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`)은 cartographer 와 뜻이 같다.
 - localization 모드는 node 하나 안에서 `mode` parameter 로 바꾼다(cartographer 는 pure localization 설정과 별도 launch 를 쓴다).
 - **`initialpose` 의 covariance 가 탐색 창을 정한다**(cartographer_ros 에는 없는 동작).
 
@@ -272,6 +323,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 - scan, 몸체, odom 사이의 TF 가 없으면 아무것도 하지 않는다.
 - `tf_smoothing` 은 값이 **작을수록** 더 천천히 따라간다(0.1 = 매번 10%). 하지만 0 은 "smoothing 없음(바로 적용)" 이라서 0 근처에서 동작이 불연속이다.
 - origin 이 회전된 지도는 맞지 않는다.
+- 저장한 지도의 면은 켜 둔 재구성 노드의 면보다 덜 덮는다: 실물 녹화 하나에서 재구성 노드의 표면 가운데 16 % (책상 윗면 일부 포함) 는 저장한 파일에 6 cm 안의 면이 없었다. 있는 면끼리는 맞는다(중앙 0.6 cm, 99 % 가 5 cm 안). 까닭은 아직 모른다.
 
 ## 관련 문서
 
@@ -287,5 +339,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 - [`include/srf_cartographer/scan_matcher.hpp`](include/srf_cartographer/scan_matcher.hpp)
 - [`include/srf_cartographer/probability_grid.hpp`](include/srf_cartographer/probability_grid.hpp)
 - [`include/srf_cartographer/pose_graph.hpp`](include/srf_cartographer/pose_graph.hpp) · [`src/pose_graph.cpp`](src/pose_graph.cpp) (loop closure)
+- [`include/srf_cartographer/plugins/loop_closers.hpp`](include/srf_cartographer/plugins/loop_closers.hpp) · [`src/plugins/loop_closers.cpp`](src/plugins/loop_closers.cpp) · [`include/srf_cartographer/place_recognition.hpp`](include/srf_cartographer/place_recognition.hpp) · [`src/place_recognition.cpp`](src/place_recognition.cpp) (Scan Context, MapClosures)
 - [`include/srf_cartographer/visual_odometry.hpp`](include/srf_cartographer/visual_odometry.hpp) · [`src/visual_odometry.cpp`](src/visual_odometry.cpp)
+- [`include/srf_cartographer/hole_filling.hpp`](include/srf_cartographer/hole_filling.hpp) · [`src/hole_filling.cpp`](src/hole_filling.cpp) (내는 지도 · 점의 구멍 채우기) · [`include/srf_cartographer/map_mesh.hpp`](include/srf_cartographer/map_mesh.hpp) · [`src/map_mesh.cpp`](src/map_mesh.cpp) (저장할 때 만드는 면)
 - 테스트: [`tests/test_cartographer.cpp`](tests/test_cartographer.cpp)

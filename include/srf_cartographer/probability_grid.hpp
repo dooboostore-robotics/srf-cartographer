@@ -50,6 +50,9 @@ class ProbabilityGrid {
   // floor: 바닥이 보인 점 — sensor 에서 거기까지와 그 칸을 빈 곳 쪽으로 (벽이 안 보이는 방 한가운데도 빈 칸이 된다)
   void insert_points(const std::vector<std::pair<double, double>>& hits, std::optional<std::pair<double, double>> sensor = std::nullopt,
                      const std::vector<std::pair<double, double>>& floor = {});
+  // 점마다 센서가 다를 때 (카메라 여럿을 합친 구름 — vp_*): hit_sensors · floor_sensors 는 hits · floor 와 같은 수, nullopt 인 점은 광선 없이
+  void insert_points(const std::vector<std::pair<double, double>>& hits, const std::vector<std::optional<std::pair<double, double>>>& hit_sensors,
+                     const std::vector<std::pair<double, double>>& floor, const std::vector<std::optional<std::pair<double, double>>>& floor_sensors);
 
   // 다른 격자 (자기 좌표계 — 묶음 지도) 를 pose (x, y, yaw) 로 옮겨 겹친다: 칸마다 log-odds 를 더하고 넣은 칸 (held) 도 옮긴다.
   //   결과 칸마다 거꾸로 옮겨 layer 의 칸을 읽는다 — 돌려 놓아도 벽에 구멍이 안 난다

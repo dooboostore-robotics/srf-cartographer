@@ -41,14 +41,26 @@ struct SurfacePoints {
   std::vector<std::array<std::uint8_t, 3>> colors;
 };
 
+// project 가 점마다 그 점을 본 센서를 적는다: 구름에 vp_* (카메라 여럿을 합친 구름 — concatenate_data) 가 있으면 점마다 그 센서, 없으면 클라우드 원점 하나.
+//   거리 (min_range · max_range) 와 바닥 여유 (floor_slope) 도 그 센서에서 잰다
+struct ProjectedViewpoints {
+  std::vector<std::array<double, 3>> at;           // 센서 자리 (parent 좌표) — 구름에 나온 차례
+  std::vector<std::uint8_t> of_point, of_floor;    // 내놓은 점 · floor_seen 점마다 at 번호
+};
+
 ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& parent_from_cloud,
                    double min_z, double max_z, double cell, double floor_slope = 0.0,  // floor_slope: 센서에서 1 m 멀어질 때마다 아래 높이를 이만큼 올린다
                    ScanPoints* floor_seen = nullptr,  // 주면: 그 높이 아래로 보인 점 (바닥) 을 칸마다 하나씩 담는다
                    double min_range = 0.0,
                    const PointFilter& exclude = {},
                    SurfacePoints* surface = nullptr,
-                   double max_range = 0.0);  // 센서에서 이보다 먼 점은 버린다 (0 = 상한 없음) — 깊이 카메라의 먼 잡음이 벽 너머까지 빈칸 광선을 긋는다
-//   exclude: 참을 주는 점 (클라우드 좌표) 은 버린다 — 자기 몸 · 정해 둔 영역
+                   double max_range = 0.0,  // 센서에서 이보다 먼 점은 버린다 (0 = 상한 없음) — 깊이 카메라의 먼 잡음이 벽 너머까지 빈칸 광선을 긋는다
+                   ProjectedViewpoints* viewpoints = nullptr);  // 주면: 점마다 그 점을 본 센서 (위)
+
+// 센서마다 · angle_increment (rad) 방향 칸마다 가장 가까운 점이면 1, 아니면 0 (ROS 의 pointcloud_to_laserscan 처럼) — 책상 윗면 · 먼 잡음이 넓은 벽이 되지 않고 앞쪽 윤곽만 선으로 남는다.
+//   origins · of_point: project 의 ProjectedViewpoints (at · of_point)
+std::vector<std::uint8_t> nearest_per_direction(const ScanPoints& points, const std::vector<std::uint8_t>& of_point, const std::vector<std::array<double, 3>>& origins, double angle_increment);
+//   project 의 exclude: 참을 주는 점 (클라우드 좌표) 은 버린다 — 자기 몸 · 정해 둔 영역
 //   min_range: 센서에서 이보다 가까운 점은 버린다 (자기 몸 — 팔 · 그리퍼, 깊이 카메라의 최소 거리 안쪽 노이즈)
 
 // 점들이 이루는 벽의 방향 (직각인 벽들은 같은 방향으로 친다 — 90° 마다 같다): 점마다 둘레 radius 안 이웃의 선 방향을 구해 4 배각으로 평균한다.
@@ -71,6 +83,11 @@ double score(const ProbabilityGrid& grid, const ScanPoints& points, const Pose2&
 std::pair<Pose2, double> match(const ProbabilityGrid& grid, const ScanPoints& points, const Pose2& guess,
                                double linear_window = 0.1, double angular_window = 0.1,
                                double translation_weight = 0.0, double rotation_weight = 0.0);
+
+// 높이 층마다 격자 하나 · 점 하나 (layers[i] 의 점은 grids[i] 에 맞춘다): 점수 = 모든 점의 벽 확률 평균. 층이 하나면 위 match 와 같다
+std::pair<Pose2, double> match_layers(const std::vector<const ProbabilityGrid*>& grids, const std::vector<ScanPoints>& layers, const Pose2& guess,
+                                      double linear_window = 0.1, double angular_window = 0.1,
+                                      double translation_weight = 0.0, double rotation_weight = 0.0);
 
 // 매칭이 준 자세에서 점으로 알 수 없는 쪽 보정을 뺀다: 점 (센서 좌표) 이 한 직선 — 평평한 벽 한 면 — 위에만 있으면 그 벽을 따라가는 쪽 자리는 정해지지 않는다.
 // 좁은 시야의 카메라는 자주 그렇고, 그쪽 보정을 그대로 받으면 매칭마다 조금씩 밀린 것이 쌓인다 (시뮬: 카메라만 SLAM 끝 오차 7 ~ 14 cm → 2 cm).

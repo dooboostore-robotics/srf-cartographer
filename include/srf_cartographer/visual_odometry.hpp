@@ -29,14 +29,21 @@ struct VisualFrame {
 
 // 색 점 구름 (x y z rgb, 센서의 광학 좌표: z 가 앞) → 특징점. base_from_cloud: 그 순간 base 에서 본 센서 (팔 끝 카메라면 팔 자세가 들어 있다)
 //   exclude: 참을 주는 점 (클라우드 좌표) 에서는 특징점을 안 뽑는다 (자기 몸 — 카메라와 같이 움직여 "안 움직였다" 쪽으로 끈다)
-VisualFrame visual_frame(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& base_from_cloud, const PointFilter& exclude = {});
+//   options: 이웃한 장끼리 (주행거리계) 는 튼튼한 점 조금이면 되고, 한참 뒤 다시 본 곳을 알아보는 데는 (loop) 많을수록 좋다
+struct VisualOptions {
+  int cell = 12;           // px: 이 칸마다 모서리 하나
+  int fast_threshold = 10; // 밝기 차가 이보다 커야 모서리
+  int steady = 3;          // px: 둘레 이만큼이 비지 않고 깊이가 이어져야 쓴다
+};
+VisualFrame visual_frame(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& base_from_cloud, const PointFilter& exclude = {}, const VisualOptions& options = {});
 
 struct VisualMotion {
   Pose2 motion;  // from 의 base 에서 본 to 의 base
   int inliers;   // 그 움직임에 맞는 짝 수
+  double height = 0.0;  // to 의 base 가 from 보다 높다고 보인 만큼 (m, free_height 일 때만) — 손에 든 몸의 높이 밀림
 };
 // 짝이 kVisualMinInliers 보다 적으면 (무늬 없는 벽 · 너무 많이 돌았다) nullopt
-std::optional<VisualMotion> visual_motion(const VisualFrame& from, const VisualFrame& to);
+std::optional<VisualMotion> visual_motion(const VisualFrame& from, const VisualFrame& to, bool free_height = false);  // free_height: 높이도 푼다 (한참 뒤 다시 본 곳 — 그동안 높이가 밀렸을 수 있다)
 inline constexpr int kVisualMinInliers = 15;
 
 // 랜드마크: 지나온 곳에서 남긴 기준 장. 그곳에 다시 오면 이 장에 맞춰 그동안 쌓인 오차를 되돌린다.

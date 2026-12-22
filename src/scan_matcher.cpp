@@ -49,18 +49,43 @@ bool CloudBox::holds(double x, double y, double z) const {
 
 ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine::msgs::Transform& parent_from_cloud,
                    double min_z, double max_z, double cell, double floor_slope, ScanPoints* floor_seen, double min_range, const PointFilter& exclude,
-                   SurfacePoints* surface, double max_range) {
+                   SurfacePoints* surface, double max_range, ProjectedViewpoints* viewpoints) {
   std::vector<std::array<float, 3>> points;
   std::vector<std::array<std::uint8_t, 3>> colors;
   ScanPoints out;
+  if (viewpoints) *viewpoints = {};
   if (!srf_engine::read_cloud(cloud, points, colors)) return out;
+  // 센서 자리: 카메라 여럿을 합친 구름이면 점마다 (vp_*), 아니면 클라우드 원점 하나. 번호는 구름에 나온 차례 (층마다 불러도 같다)
+  std::vector<std::array<float, 3>> vp;
+  const bool viewed = srf_engine::read_viewpoints(cloud, vp);
+  std::vector<std::array<float, 3>> sensors{{0.0F, 0.0F, 0.0F}};
+  std::vector<std::uint8_t> sensor_of(viewed ? points.size() : 0, 0);
+  if (viewed && !points.empty()) {
+    sensors.assign(1, vp[0]);
+    std::size_t last = 0;
+    for (std::size_t n = 0; n < points.size(); ++n) {
+      if (vp[n] != sensors[last]) {  // 합친 구름은 센서마다 이어져 있다: 바뀔 때만 찾는다
+        const auto found = std::find(sensors.begin(), sensors.end(), vp[n]);
+        if (found != sensors.end()) last = static_cast<std::size_t>(found - sensors.begin());
+        else if (sensors.size() < 255) sensors.push_back(vp[n]), last = sensors.size() - 1;  // shortcut: 센서 255 개까지 (넘는 것은 앞 센서로 친다)
+      }
+      sensor_of[n] = static_cast<std::uint8_t>(last);
+    }
+  }
+  std::vector<srf_engine::msgs::Vector3> sensors_in_parent;
+  for (const auto& s : sensors) sensors_in_parent.push_back(srf_engine::math::apply(parent_from_cloud, srf_engine::msgs::Vector3{s[0], s[1], s[2]}));
+  if (viewpoints)
+    for (const auto& s : sensors_in_parent) viewpoints->at.push_back({s.x, s.y, s.z});
   std::unordered_set<std::uint64_t> seen, seen_floor;
   const bool colored = colors.size() == points.size();
   for (std::size_t n = 0; n < points.size(); ++n) {
     const auto& p = points[n];
     if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
-    if (p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < min_range * min_range) continue;
-    if (max_range > 0.0 && p[0] * p[0] + p[1] * p[1] + p[2] * p[2] > max_range * max_range) continue;
+    const std::uint8_t sensor = viewed ? sensor_of[n] : 0;
+    const auto& o = sensors[sensor];
+    const double range2 = (p[0] - o[0]) * (p[0] - o[0]) + (p[1] - o[1]) * (p[1] - o[1]) + (p[2] - o[2]) * (p[2] - o[2]);  // 그 점을 본 센서에서
+    if (range2 < min_range * min_range) continue;
+    if (max_range > 0.0 && range2 > max_range * max_range) continue;
     if (exclude && exclude(p[0], p[1], p[2])) continue;
     const auto q = srf_engine::math::apply(parent_from_cloud, srf_engine::msgs::Vector3{p[0], p[1], p[2]});
     if (surface) {
@@ -68,16 +93,36 @@ ScanPoints project(const srf_engine::msgs::PointCloud2& cloud, const srf_engine:
       if (colored) surface->colors.push_back(colors[n]);
     }
     // 센서에서 멀수록 바닥 여유를 더 준다: 센서 자세가 조금 기울면 (floor_slope = tan 오차) 먼 바닥이 떠 보여 벽으로 찍힌다
-    const double floor = min_z + floor_slope * std::hypot(q.x - parent_from_cloud.translation.x, q.y - parent_from_cloud.translation.y);
+    const double floor = min_z + floor_slope * std::hypot(q.x - sensors_in_parent[sensor].x, q.y - sensors_in_parent[sensor].y);
     if (q.z > max_z) continue;
     const auto i = static_cast<std::int32_t>(std::floor(q.x / cell)), j = static_cast<std::int32_t>(std::floor(q.y / cell));
     if (q.z < floor) {  // 바닥이 보였다 (칸마다 하나)
-      if (floor_seen && seen_floor.insert((static_cast<std::uint64_t>(static_cast<std::uint32_t>(i)) << 32) | static_cast<std::uint32_t>(j)).second) floor_seen->emplace_back(q.x, q.y);
+      if (floor_seen && seen_floor.insert((static_cast<std::uint64_t>(static_cast<std::uint32_t>(i)) << 32) | static_cast<std::uint32_t>(j)).second) {
+        floor_seen->emplace_back(q.x, q.y);
+        if (viewpoints) viewpoints->of_floor.push_back(sensor);
+      }
       continue;
     }
-    if (seen.insert((static_cast<std::uint64_t>(static_cast<std::uint32_t>(i)) << 32) | static_cast<std::uint32_t>(j)).second) out.emplace_back(q.x, q.y);
+    if (seen.insert((static_cast<std::uint64_t>(static_cast<std::uint32_t>(i)) << 32) | static_cast<std::uint32_t>(j)).second) {
+      out.emplace_back(q.x, q.y);
+      if (viewpoints) viewpoints->of_point.push_back(sensor);
+    }
   }
   return out;
+}
+
+std::vector<std::uint8_t> nearest_per_direction(const ScanPoints& points, const std::vector<std::uint8_t>& of_point, const std::vector<std::array<double, 3>>& origins, double angle_increment) {
+  std::unordered_map<std::uint64_t, std::pair<double, std::size_t>> nearest;  // (센서, 방향 칸) → 거리² · 점 번호
+  for (std::size_t n = 0; n < points.size(); ++n) {
+    const auto& o = origins[of_point[n]];
+    const double dx = points[n].first - o[0], dy = points[n].second - o[1], range2 = dx * dx + dy * dy;
+    const auto bin = static_cast<std::uint32_t>((std::atan2(dy, dx) + std::numbers::pi) / angle_increment);
+    const auto [at, added] = nearest.try_emplace((static_cast<std::uint64_t>(of_point[n]) << 32) | bin, range2, n);
+    if (!added && range2 < at->second.first) at->second = {range2, n};
+  }
+  std::vector<std::uint8_t> front(points.size(), 0);
+  for (const auto& [key, value] : nearest) front[value.second] = 1;
+  return front;
 }
 
 std::optional<std::pair<double, double>> wall_direction(const ScanPoints& points, double radius) {
@@ -142,15 +187,31 @@ double score(const ProbabilityGrid& grid, const ScanPoints& points, const Pose2&
 std::pair<Pose2, double> match(const ProbabilityGrid& grid, const ScanPoints& points, const Pose2& guess,
                                double linear_window, double angular_window, double translation_weight,
                                double rotation_weight) {
+  return match_layers({&grid}, {points}, guess, linear_window, angular_window, translation_weight, rotation_weight);
+}
+
+std::pair<Pose2, double> match_layers(const std::vector<const ProbabilityGrid*>& grids, const std::vector<ScanPoints>& layers, const Pose2& guess,
+                                      double linear_window, double angular_window, double translation_weight, double rotation_weight) {
+  std::size_t total = 0;
+  for (const auto& points : layers) total += points.size();
+  const auto score_at = [&](const Pose2& pose) {
+    if (total == 0) return 0.0;
+    const double c = std::cos(pose[2]), s = std::sin(pose[2]);
+    double sum = 0.0;
+    for (std::size_t l = 0; l < layers.size(); ++l)
+      for (const auto& [px, py] : layers[l]) sum += grids[l]->probability(pose[0] + c * px - s * py, pose[1] + s * px + c * py);
+    return sum / static_cast<double>(total);
+  };
   Pose2 best = guess;
-  double best_score = score(grid, points, guess);
-  if (points.empty()) {
+  double best_score = score_at(guess);
+  if (total == 0) {
     return {best, best_score};
   }
   double window_linear = linear_window;
   double window_angular = angular_window;
   static constexpr double kStages[][2] = {{0.05, 0.025}, {0.0125, 0.00625}, {0.003, 0.0015}};
-  std::vector<std::pair<double, double>> rotated(points.size());
+  std::vector<std::vector<std::pair<double, double>>> rotated(layers.size());
+  for (std::size_t l = 0; l < layers.size(); ++l) rotated[l].resize(layers[l].size());
   for (const auto& stage : kStages) {
     const double linear_step = stage[0];
     const double angular_step = stage[1];
@@ -161,21 +222,23 @@ std::pair<Pose2, double> match(const ProbabilityGrid& grid, const ScanPoints& po
       const double yaw = center[2] + static_cast<double>(k) * angular_step;
       const double c = std::cos(yaw);
       const double s = std::sin(yaw);
-      for (std::size_t index = 0; index < points.size(); ++index) {
-        const double px = points[index].first;
-        const double py = points[index].second;
-        rotated[index] = {c * px - s * py, s * px + c * py};
-      }
+      for (std::size_t l = 0; l < layers.size(); ++l)
+        for (std::size_t index = 0; index < layers[l].size(); ++index) {
+          const double px = layers[l][index].first;
+          const double py = layers[l][index].second;
+          rotated[l][index] = {c * px - s * py, s * px + c * py};
+        }
       for (int i = -n; i <= n; ++i) {
         const double x = center[0] + static_cast<double>(i) * linear_step;
         for (int j = -n; j <= n; ++j) {
           const double y = center[1] + static_cast<double>(j) * linear_step;
           double sum = 0.0;
-          for (const auto& [rx, ry] : rotated) {
-            sum += grid.probability(x + rx, y + ry);
-          }
+          for (std::size_t l = 0; l < layers.size(); ++l)
+            for (const auto& [rx, ry] : rotated[l]) {
+              sum += grids[l]->probability(x + rx, y + ry);
+            }
           const double dx = x - guess[0], dy = y - guess[1], dyaw = wrap_angle(yaw - guess[2]);
-          const double value = sum / static_cast<double>(rotated.size()) *
+          const double value = sum / static_cast<double>(total) *
                                std::exp(-(translation_weight * (dx * dx + dy * dy) + rotation_weight * dyaw * dyaw));
           if (value > best_score) {
             best = {x, y, yaw};

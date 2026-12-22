@@ -9,18 +9,19 @@ Part of the [srf family](https://github.com/dooboostore-robotics/srf#the-srf-fam
 
 ## Build
 
-Put srf-engine and srf-tf next to this repo (or pass `-DSRF_ENGINE_DIR=` / `-DSRF_TF_DIR=`; without them they are fetched from GitHub once):
+Put srf-engine, srf-tf and srf-point-cloud-reconstruction next to this repo (or pass `-DSRF_ENGINE_DIR=` / `-DSRF_TF_DIR=` / `-DSRF_POINT_CLOUD_RECONSTRUCTION_DIR=`; without them they are fetched from GitHub once):
 
 ```bash
 git clone https://github.com/dooboostore-robotics/srf-engine.git
 git clone https://github.com/dooboostore-robotics/srf-tf.git
+git clone https://github.com/dooboostore-robotics/srf-point-cloud-reconstruction.git   # its TSDF and mesher build the faces of a saved map
 git clone https://github.com/dooboostore-robotics/srf-cartographer.git && cd srf-cartographer
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4
 ctest --test-dir build --output-on-failure      # srf_cartographer_tests
 ```
 
-In your project, after srf-engine and srf-tf:
+In your project, after srf-engine and srf-tf (and srf-point-cloud-reconstruction, if you add it yourself):
 
 ```cmake
 add_subdirectory(../srf-cartographer srf_cartographer)
@@ -100,6 +101,9 @@ flowchart TD
 - Each cell accumulates the "probability of being a wall" as **log-odds**. Cells a ray passes through get −0.4 (toward free), the end-point cell gets +0.85 (toward wall), and values are clamped to −2.0 ~ 3.5.
 - Cells are created only when needed. Unknown cells have probability 0.5.
 - When published as a map message, the grid is cropped to the smallest rectangle containing every touched cell and converted to probability 0~100 (−1 if unknown).
+- **Unknown cells (`fill_holes_2d`, off by default; for viewing only)**, two ways. **A diameter in m**: a group of connected unknown cells becomes free (0) when every cell around it is free (below 50) and the circle holding it is smaller than the given diameter. A group that touches a wall-side cell, even at a corner, or the edge of the map stays unknown, and gaps in walls are never closed. Only the published `map` changes: matching, submaps and loop closing never see it. **A saved map does contain the filled cells** (map_saver writes the `map` it receives), and so does localization in that map.
+  - **`surface`**: decides the unknown cells of the *saved* map from the faces built on save (needs `fill_holes_3d` and `map_mesh_memory_mb`), by the rule used for clouds: a face between `points_min_height` and `points_max_height` makes the cell a wall, only a face at floor height makes it free, no face leaves it unknown. Observed cells never change. The live `map`, matching and loop closing are not touched. `map.pgm` is rewritten when the faces are done, so a map loaded before that must be loaded again.
+  - **Before turning it on**: do not let a robot plan in such a map. In a simulated classroom (two seeds, exact poses), of the cells `surface` newly called free, 62–80 % were really free with `fill_holes_3d: full` and 78 % with `0.3`, against 85 % for cells the camera saw as free and 45–51 % for the diameter way at 0.3. Of the cells it called objects, 55–62 % (`full`) and 95 % (`0.3`) were objects. On a real hand-held recording, 66 % of the cells filled by diameter (under 30 cm) had objects above them.
 - When a saved map (`OccupancyGrid`) is received, cell values (0~100) are converted to probability (clamped to 0.01~0.99) → log-odds to build the grid. **Rotation of the map origin is ignored.**
 
 ### 2. Scan matching
@@ -108,7 +112,7 @@ Searches a grid around the predicted pose (`map_to_odom ∘ sensor pose in odom`
 
 - Three passes, progressively finer: (5 cm, 0.025 rad) → (1.25 cm, 0.00625 rad) → (3 mm, 0.0015 rad). The first pass covers `±linear_search_window` and `±angular_search_window`; later passes cover only half the previous pass's step.
 - Score = average wall probability at the point positions (bilinear interpolation).
-- **delta cost**: if `translation_delta_cost_weight` (wt) or `rotation_delta_cost_weight` (wr) is greater than 0, the score is multiplied by `exp(−(wt·translation² + wr·rotation²))`. The farther from the predicted pose, the lower the score, so a few points from people or objects not on the map can't drag the pose sideways.
+- **delta cost**: if `matcher.translation_delta_cost_weight` (wt) or `matcher.rotation_delta_cost_weight` (wr) is greater than 0, the score is multiplied by `exp(−(wt·translation² + wr·rotation²))`. The farther from the predicted pose, the lower the score, so a few points from people or objects not on the map can't drag the pose sideways.
 - Scan points are evenly downsampled to about `num_matching_points` (for speed).
 - If the score is below `min_score`, the match is discarded (`rejected()` increments) and the odometry prediction is trusted as is.
 
@@ -160,7 +164,13 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 
 - In `mapping`, when a cloud used in a match is inserted into the map (after moving by `motion_filter`), its 3D points are accumulated in `map` coordinates: any height, filtered only by `points_min_range` and the exclude regions. One point (the latest) per `map_surface_save_resolution` cell; gray if the cloud has no color.
 - Publishing thins them to `map_surface_resolution`. Points between `points_min_height` and `points_max_height` are output only where the 2D grid says wall (probability > 0.65); this applies to `surface.ply` too.
-- Accumulated points are not moved by later pose corrections, and removed objects stay. Changing `mode` discards them and publishes an empty cloud.
+- When a loop closes, the accumulated points move with the keyframe that inserted them. Removed objects stay. Changing `mode` discards them and publishes an empty cloud.
+- **Small holes (`fill_holes_3d`, off by default)**: a number (diameter in m) fills gaps inside flat surfaces of the published cloud with points at the same spacing, coloured from the points around them. Gaps open to the outside, gaps between objects, clutter that is not a surface, and gaps up to two cells wide are left alone. Between `points_min_height` and `points_max_height` a point is added only where the published 2D map says wall, and none above it, so the 2D costmap gains no obstacle (3D costmap layers can gain voxels inside those wall cells). `surface.ply` never contains these points. `full` does not fill points: from points alone, an unseen area cannot be told from a passage. It fills only the faces below. Cost on a PC core: 29 ms for 48 000 points, 151 ms for 287 000, every 2 s at most.
+- **Faces (`map_mesh_memory_mb`, off by default)**: in `mapping`, the cloud of every keyframe is kept in memory with its 6-DoF sensor pose, thinned to the nearest point per viewing direction (about 90 KB per keyframe). When the map is saved, `write_state` writes them with the loop-corrected poses to `keyframe_clouds.bin` (40 MB for a 93 s walk) and answers. In the background a mesh is then built from that file with srf-point-cloud-reconstruction on the CPU and added to `surface.ply`: cell `map_surface_resolution`, depth up to 4 m, holes filled per `fill_holes_3d`. Filled faces carry `property uchar filled` = 1.
+  - It takes half the CPU cores at low priority (Linux), so mapping and driving come first. That 93 s walk took, on one core of a PC: 40 s at 2 cm, 21 s at 3 cm, 10 s at 5 cm (12 s with `full`). Expect a few times that on a Raspberry Pi (not measured) and use 5 cm there.
+  - Progress and result are in `diagnostics` as `<node>: map_mesh` (`state` building · done · failed, `percent`, `map`). Files are replaced only when finished. If the App stops before that, the points and `keyframe_clouds.bin` are there, and the next `load_state` of that map builds the faces again.
+  - The vertices of the faces are not map points: readers of points (map_server's `map_surface_loaded`, and through it the costmap) skip them. To other programs the file is a standard PLY mesh.
+  - Above the memory limit, the keyframes that moved least are dropped first. Nothing is written to disk before saving. Only depth cameras give faces; a 360° lidar's clouds are kept but not meshed. Views with nothing at wall height are not keyframes and leave gaps.
 - Saving is `write_state`; loading is done by map_server of [srf-map](https://github.com/dooboostore-robotics/srf-map#readme) (`map_surface_loaded`).
 
 ## Interface
@@ -179,6 +189,7 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | Out | `tf` | `tf2_msgs/TFMessage` | `QOS_TF` | `map_frame → odom_frame` |
 | Out | `map` | `nav_msgs/OccupancyGrid` | `QOS_LATCHED` | Mapping mode only |
 | Out | `slam_status` | `std_msgs/String` | `QOS_LATCHED` | Current mode |
+| Out | `map_path` | `nav_msgs/Path` | `QOS_LATCHED` | Keyframe poses (`tracking_frame` in `map_frame`, each with the stamp of its cloud or scan) as corrected by the last loop closure, like rtabmap's `mapPath`. Published only when a loop closes, empty when a new map starts. srf-point-cloud-reconstruction rebuilds its 3D map from it. Off with `enable_map_path` |
 | Out | value of `map_surface_topic` | `sensor_msgs/PointCloud2` (xyz rgb, `map_frame`) | `QOS_LATCHED` | 3D map; only when changed, at least 2 s apart. None if `""` |
 
 ### Parameters
@@ -192,44 +203,85 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `points_topic` | string | `"points"` | | Read at construction only (read-only). `""` = lidar only |
 | `points_min_height` · `points_max_height` | double | `0.05` · `0.5` | | Height band (m, `odom` z) of the cloud points that are used; below is the floor, above is what the robot drives under |
 | `body_clear_radius` | double | `0.0` | 0 ≤ x < 2 | While mapping, mark the cells within this radius (m) of the robot as free (0 = off). For robots whose only sensor cannot see under itself (a camera): the path it drove stays unknown otherwise |
-| `visual_topic` | string | `""` | | Read-only. Visual odometry: a colored point cloud (x y z rgb, as the sensor publishes it). Features seen in two clouds give the motion between them, and where it differs from odom, map → odom is corrected at once — turning no longer twists the pose when odom is off. Empty = off (nothing is computed) |
-| `odom_static` | bool | `false` | | The odom frame knows nothing of the motion (a hand-held camera: `odom → base` is a fixed TF). Scan matching is normally skipped while odom says the robot has not moved; with this on it matches every cloud, from the last pose as the prediction. Use it with `translation_delta_cost_weight` = `rotation_delta_cost_weight` = 0 and a wider search window |
+| `visual_topic` | string | `""` | | Read-only. Visual odometry: a colored point cloud (x y z rgb, as the sensor publishes it; points with rgb 0 have no color and are left out). Features seen in two clouds give the motion between them, and where it differs from odom, map → odom is corrected at once — turning no longer twists the pose when odom is off. Empty = off (nothing is computed) |
+| `odom_static` | bool | `false` | | The odom frame knows nothing of the motion (a hand-held camera: `odom → base` is a fixed TF). Scan matching is normally skipped while odom says the robot has not moved; with this on it matches every cloud, from the last pose as the prediction. Use it with `matcher.translation_delta_cost_weight` = `matcher.rotation_delta_cost_weight` = 0 and a wider search window |
+| `enable_map_path` | bool | `true` | | Publish `map_path` when a loop closes |
 | `wall_yaw_lock` | bool | `false` | | Take the heading from the direction of the walls: the map's wall direction (mod 90°) minus the direction of the walls in view. No error accumulates over turns, for rooms with right-angled walls and a narrow sensor. Ignored when it differs from the expected heading by more than 8° |
-| `points_self_filter_padding` | double | `0.0` | 0 ≤ x < 0.5 | Drop cloud points on the robot's own body: each URDF link's collision shape (from `robot_description`), inflated by this much (m), placed by TF at the cloud's stamp — arm and gripper included. `0` = off. `package_path` (read-only) is where `package://` meshes are found |
+| `points_self_filter_padding` | double | `0.0` | 0 ≤ x < 0.5 | Drop cloud points on the robot's own body: each URDF link's collision shape (from `robot_description`), inflated by this much (m), placed by TF at the cloud's stamp — arm and gripper included. `0` = off. `package://` meshes are found through the App's `context.packages()` (`Context::Options::packages`) |
 | `points_exclude_boxes` | string | `""` | | Regions to drop from the cloud (the robot's own body, or any area you choose): boxes attached to TF frames, so a box on an arm or gripper link follows it. Format `frame:cx,cy,cz,sx,sy,sz;frame:…` (center and size in that frame, m), e.g. `end_effector_link:0,0,0,0.16,0.16,0.08;base_link:0,0,0.1,0.4,0.35,0.3`. Also keeps visual odometry from tracking the robot's own parts |
 | `points_min_range` | double | `0.0` | ≥ 0 | Cloud points nearer the sensor than this are dropped (the robot's own arm or gripper, noise inside a depth camera's minimum range). Set it when `points_topic` is the sensor's own cloud instead of a self-filtered one |
 | `points_max_range` | double | `0.0` | ≥ 0 | Cloud points farther from the sensor than this are dropped (0 = no limit). A depth camera's far noise (glass, shiny floor) otherwise draws free-space streaks past the walls |
+| `transform_timeout` | double | `0.0` | 0 – 1 | Wait this long (s) for the odom pose at the cloud's own time, as in `slam_toolbox`. Set it when odom is computed from the same cloud (ICP odometry): the cloud arrives first, so without waiting it is drawn at the previous pose and its image features are lost to `VisualLoopCloser` |
+| `points_angle_increment` | double | `0.0` | 0 ≤ x < 0.5 | Draw the published map from only the nearest cloud point in each direction bin of this width (rad) around each sensor, as `pointcloud_to_laserscan` does (0 = draw all). Table tops and far noise then leave a thin front outline instead of filled areas. Matching and loop closing while mapping still use every point; localization in such a map uses the nearest points. Takes effect at the next new map |
 | `points_floor_slope` | double | `0.0` | 0 ≤ x < 1 | Raise the lower bound by this much per metre from the sensor (tan of the sensor's tilt error): a slightly tilted camera sees the far floor lifted, which would be drawn as walls |
-| `package_path` | string | `""` | | Read-only. Folder where `package://` collision meshes are found |
 | `map_surface_topic` | string | `""` | | Read-only. Topic the 3D map cloud is published on (usually `map_surface`). `""` = no 3D is accumulated |
 | `map_surface_resolution` | double | `0.02` | > 0 | Cell size (m) of what is published on `map_surface_topic` (live view · costmap) |
 | `map_surface_save_resolution` | double | `0.005` | > 0 | Cell size (m) the 3D points are accumulated at; also the density of `surface.ply` written on `write_state` |
+| `fill_holes_3d` | string | `"none"` | `none`, `full` or a diameter > 0 (m) as text | Fill holes smaller than this in the published 3D points and in the faces written on save; `full` closes the faces completely and leaves the points alone. In yaml quote the number: `"0.15"` |
+| `map_mesh_memory_mb` | double | `0.0` | ≥ 0 | Write faces into `surface.ply` (and `keyframe_clouds.bin`) when the map is saved, keeping up to this many MB of keyframe clouds in memory. `0` = off |
+| `fill_holes_2d` | string | `"none"` | `none`, `surface` or a diameter > 0 (m) as text | For viewing only. A diameter: unknown holes smaller than this, surrounded only by free cells, become free in the published `map` (and so in the saved map). `surface`: the unknown cells of the saved map are decided by the height of the faces; refused while `fill_holes_3d` is `none`. In yaml quote a number: `"0.15"` |
 | `resolution` | double | `0.05` | > 0 | Cell size of a new map (m); a change applies from the next new map (mapping mode, reset, map load) |
 | `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period. Changing it rebuilds the timer |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period. Changing it rebuilds the timer |
 | `linear_search_window` | double | `0.1` | > 0 | Normal position search window ± (m) |
 | `angular_search_window` | double | `6°` (0.1047 rad) | > 0 | Normal angle search window ± (rad) |
-| `translation_delta_cost_weight` | double | `0.0` | ≥ 0 | Translation penalty (0 = none) |
-| `rotation_delta_cost_weight` | double | `0.0` | ≥ 0 | Rotation penalty (0 = none) |
+| `relocalize_after_rejects` · `relocalize_linear_window` · `relocalize_angular_window` | int · double · double | `0` · `1.0` · `π` | ≥ 0 · > 0 · > 0 | When this many narrow matches in a row are rejected (lost), search wide once with these windows (mapping and localization) on `matcher.relocalization_device`. `0` = off |
 | `min_score` | double | `0.55` | 0~1 | Matches below this are discarded |
 | `motion_filter_max_distance` | double | `0.05` | > 0 | Minimum movement before inserting into the map (m) |
 | `motion_filter_max_angle` | double | `3°` (0.0524 rad) | > 0 | Minimum rotation before inserting into the map (rad) |
-| `loop_closure` | bool | `true` | | In `mapping`, once 20 keyframes exist, keep each map insertion as a keyframe and close loops: when the robot comes back within `loop_search_radius` of a keyframe it left more than `loop_min_travel` ago, match recent points against the old submaps around it (±0.6 m, ±20°); if the score reaches `loop_min_score`, solve the 2D pose graph (keyframes + submaps), overlay the submaps again at their new poses and move the 3D points with their keyframes (on its own thread) |
 | `submap_length` | double | `1.0` | ≥ 0 | Length of one submap (m). Keyframes are grouped in time into submaps with their own grid; the map is the submaps overlaid at their poses, and loop closure moves whole submaps. 0 = one node per keyframe (RTAB-Map style). Sim comparison: 1 m was the most even (0: slower, one 39 cm failure; 2 m: closes loops late in a small room). |
-| `loop_min_score` | double | `0.65` | (0, 1) | Score a loop match needs. Loops that still disagree after solving (> 0.15 m or 5°) are dropped |
-| `loop_search_radius` | double | `1.0` | > 0 | How close (m, by the current estimate) to an old keyframe the robot must be to try a loop |
-| `loop_min_travel` | double | `3.0` | > 0 | Distance travelled (m) since a keyframe before it counts as a loop candidate |
 | `num_matching_points` | int | `60` | > 0 | Number of points used for matching (approx.) |
 | `match_every` | int | `1` | ≥ 1 | Process every Nth scan |
 | `tf_smoothing` | double | `0.0` | 0 ≤ x < 1 | 0 applies immediately |
 | `mode` | string | `"mapping"` | `idle`·`mapping`·`localization` | Changeable at runtime |
+| `sampler.plugin` · `matcher.plugin` · `loop.plugin` | string | defaults in the plugin table below | a registered name | Read-only: the plugin to start with. Switch at runtime with the `set_plugin` service |
+| `sampler.edge_fraction` · `sampler.edge_radius` | double | `0.5` · `0.15` | 0~1 · 0 < x < 2 | EdgeSampler: share of corner points · neighbourhood radius (m) |
+| `matcher.translation_delta_cost_weight` · `matcher.rotation_delta_cost_weight` | double | `0.0` | ≥ 0 | CorrelativeScanMatcher: translation · rotation penalty (0 = none) |
+| `matcher.tracking_device` · `matcher.relocalization_device` | string | `"cpu"` · `"auto"` | `auto`·`cuda`·`gpu`·`mps`·`cpu` | CorrelativeScanMatcher, read-only: which device scores the candidates (OpenCL, srf-engine `compute/opencl_device.hpp`; `auto` = cuda → gpu → mps → cpu, a failing device falls to the next, an error while matching falls to the cpu). Same pose and score as the cpu. **tracking** = the usual narrow search every scan — the cpu wins there (60 points: 0.6 ms cpu vs 1.4 ms GPU, the upload dominates). **relocalization** = the wide search after a map load · initialpose · when lost (2 m · π, ~500 points: ≈ 21 s cpu vs ≈ 27 ms on an RTX 5060). The log says which device each uses |
+| `loop.synchronous` | bool | `false` | | Read-only: run loop search on the matching thread right after the keyframe is added (instead of the background loop thread) — same input → same result, for deterministic replay benchmarks. Slows matching while it searches |
+| `loop.min_score` | double | `0.65` | (0, 1) | SubmapLoopCloser · ScanContextLoopCloser · MapClosuresLoopCloser (shared): score a loop match needs. Loops that still disagree after solving (> 0.15 m or 5°) are dropped. When a new loop disagrees with an older one, the higher score wins |
+| `loop.search_radius` | double | `1.0` | > 0 | SubmapLoopCloser: how close (m) to an old keyframe the robot must be to try a loop |
+| `loop.min_travel` | double | `3.0` | > 0 | SubmapLoopCloser · ScanContext · MapClosures (shared): distance travelled (m) since a keyframe before it counts as a loop candidate |
+| `loop.exclude_recent` | int | `100` | ≥ 0 | ScanContext · MapClosures: the newest this many keyframes are never candidates (Scan Context's `NUM_EXCLUDE_RECENT`; keyframes come every 5 cm / 3°) |
+| `loop.max_radius` | double | `8.0` | > 0 | ScanContext · MapClosures: radius (m) of the local map a descriptor covers (Scan Context uses 80 m for outdoor lidar; indoor depth cameras see ~6 m) |
+| `loop.context_travel` | double | `3.0` | > 0 | ScanContext · MapClosures: a keyframe's local map = its points plus those of the keyframes in the last this many metres (a depth camera sees ~90°; a few metres of a turning handheld cover 360°) |
+| `loop.num_candidates` | int | `10` | > 0 | ScanContextLoopCloser: candidates taken by ring-key distance before the full column-shift distance (paper: 10) |
+| `loop.num_rings` · `loop.num_sectors` | int | `20` · `60` | 1~200 · 4~720 | ScanContextLoopCloser: descriptor size (paper: 20 × 60, 6° per sector — the yaw resolution before the matcher refines it) |
+| `loop.sc_threshold` | double | `0.2` | (0, 1) | ScanContextLoopCloser: maximum descriptor distance (paper code: 0.13 for 360° lidar heights; here bins count map cells). In the sim right and wrong places overlap (right 0.003–0.14, wrong down to 0.086), so this only thins candidates — the correction bound below does the rejecting |
+| `loop.max_correction` · `loop.max_correction_angle` | double | `3.0` · `45°` (0.785 rad) | > 0 | ScanContext · MapClosures: the most one found loop may move the current pose, on top of the length-based bound (0.5 m + 10 % of the loop length, 10° + 1°/m). Places that look alike (repeated doors, opposite walls of the same shape) pass the descriptor threshold and the matcher score too; this is what stops them |
+| `loop.mc_resolution` | double | `0.05` | 0.02~1 | MapClosuresLoopCloser: BEV density image pixel (m). Paper 0.5 m for outdoor lidar; 0.1 m gave too few corners indoors |
+| `loop.mc_density_threshold` | double | `0.05` | 0 ≤ x < 1 | MapClosuresLoopCloser: normalized density below this is dropped (paper default) |
+| `loop.mc_hamming_threshold` | int | `50` | 1~255 | MapClosuresLoopCloser: max Hamming distance of a descriptor match (paper default, 256-bit) |
+| `loop.mc_min_inliers` | int | `6` | ≥ 2 | MapClosuresLoopCloser: RANSAC inliers a candidate needs before the matcher checks it |
+
+### Plugins (swappable)
+
+Same shape as srf-nav's planners and controllers: one interface per slot (`include/srf_cartographer/plugins/plugin.hpp`) and a static registry of name → factory. Add your own to the constructor's last argument `CartographerPlugins` (default `builtin_plugins()`). Listing and switching are services, like ROS 2 controller_manager's `list_controllers` · `switch_controller` (`list_plugins` · `set_plugin`).
+
+| Slot | Does | Built in (bold = default) |
+|---|---|---|
+| `sampler` | Picks the points used for matching | **`srf_cartographer::UniformSampler`** (evenly) · `srf_cartographer::EdgeSampler` (corners first) |
+| `matcher` | Fits the points to the map | **`srf_cartographer::CorrelativeScanMatcher`** |
+| `loop` | Finds loops · solves the pose graph | **`srf_cartographer::SubmapLoopCloser`** (near the current estimate) · `srf_cartographer::ScanContextLoopCloser` · `srf_cartographer::MapClosuresLoopCloser` (place recognition over the whole map, see below) · `srf_cartographer::NoLoopCloser` (off) |
+
+#### Place recognition loop closers
+
+`SubmapLoopCloser` only looks around the current estimate, so after 1–2 m / 20° of drift it cannot find the place. The two place-recognition closers search **all** old keyframes by the shape of their surroundings:
+
+- Every keyframe gets a **local map**: its own points plus those of the keyframes in the last `loop.context_travel` m (relative poses from the graph), cut at `loop.max_radius` and reduced to one point per map cell and height layer — like the local maps of SC-LeGO-LOAM and KISS-SLAM, needed because a depth camera's ~90° view is too narrow for a 360° descriptor. Candidates are keyframes older than `loop.exclude_recent` and `loop.min_travel`, one per 0.2 m of travel; descriptors are cached per keyframe.
+- **`ScanContextLoopCloser`** — Scan Context (G. Kim, A. Kim, *Scan Context: Egocentric Spatial Descriptor for Place Recognition within 3D Point Cloud Map*, IROS 2018; formulas checked against the authors' code, github.com/gisbi-kim/scancontext). Polar ring × sector bins; the paper stores the maximum height per bin — keyframes keep only height layers, so a bin counts its (map cell, layer) entries. Ring key = occupied ratio per ring; the `loop.num_candidates` nearest ring keys get the full distance: mean column cosine distance over every column shift (empty columns skipped as in the authors' code; fewer than ¼ shared columns = no match). The best shift is the yaw. Differences from the paper: all ring keys and all shifts are compared brute force (no KD-tree, no sector-key shortcut — 10 000 ring keys take 0.13 ms).
+- **`MapClosuresLoopCloser`** — MapClosures (S. Gupta, T. Guadagnino, B. Mersch, I. Vizzo, C. Stachniss, *Effectively Detecting Loop Closures using Point Cloud Density Maps*, ICRA 2024; checked against github.com/PRBonn/MapClosures, used by KISS-SLAM). BEV density image of the local map (count per pixel, (C − min)/(max − min), threshold, × 255), ORB features, nearest descriptor within the Hamming threshold, RANSAC 2D rigid fit (2 pairs, 688 trials, inliers within 3 px, refit on inliers). OpenCV is not a dependency of this repo, so ORB is a small re-implementation from the papers: FAST-9 corners (Rosten & Drummond, ECCV 2006), Harris score, intensity-centroid orientation and steered 256-bit BRIEF on 5×5 box sums (Rublee et al., ICCV 2011; the pattern is BRIEF's random Gaussian G II, not ORB's learned one), plus MapClosures' self-similarity filter. All candidates are matched brute force (MapClosures uses an HBST tree). Sparse indoor maps give few corners (5–20 per local map in the sim), so this closer is weaker than Scan Context there.
+- A found place is **verified** with the correlative matcher around the descriptor's pose (Scan Context: same position, its yaw, ±0.5 m; MapClosures: the RANSAC pose, ±0.3 m / 5°) against the old submaps within `loop.context_travel` of the candidate in time (not in space — drifted submaps from other passes would be mixed in), using the last 1 m of points; it needs `loop.min_score`. The correction must stay below 0.5 m + 10 % of the loop length and 10° + 1°/m, at most `loop.max_correction` / `loop.max_correction_angle` — look-alike places pass the descriptor threshold and the matcher score (sim: a place 12 m away had Scan Context distance 0.086 and score 0.73), so this bound is what rejects them; a larger drift than the cap is not closed. The loop edge (old keyframe ↔ current keyframe, σ 3 cm / 1°) goes into the same pose graph and gate as `SubmapLoopCloser`.
+- Sim (unit test: 14 × 10 m office ring walked 1.5 times, handheld camera sweeping ±75°, 2.35 m / 21.6° drift when back at the start): `SubmapLoopCloser` closes nothing; Scan Context closes 31 times, MapClosures 19 times, every edge within 10 cm / 2° of the true relative pose (first ones: keyframe 21 ↔ 380, 0.7 cm / 0.5°; 15 ↔ 375, 3.4 cm / 0.3°). Longest search on the cpu: 250 ms (Scan Context) · 158 ms (MapClosures), measured while other builds ran. In a 30 m corridor with doors at near-regular spacing, no closer closes anything — mostly thanks to the correction bound. Scan Context assumes the same position: at a 0.67 m offset the descriptor distance is 0.6, hence candidates every 0.2 m. Most of a search is the matcher verification on the cpu (±0.5 m: ~150 ms, ±1 m: ~1 s); the GPU matcher (`matcher.relocalization_device`) is not used by the loop closers yet. The descriptor search itself is not worth a GPU (10 000 ring keys: 0.16 ms).
 
 ### Services
 
 | Name | Request → response | What it does |
 |------|--------------------|--------------|
-| `<node>/write_state` | `String` (file path) → `Bool` | If 3D points have been accumulated, writes them as `surface.ply` in the same folder at `map_surface_save_resolution`. Then writes the visual landmarks (keyframes collected from `visual_topic`, with their map poses) to the file. `false` if a write fails. map_catalog calls it with `<map folder>/slam_state.bin` when it saves a map (overwriting the `surface.ply` map_saver wrote just before) |
+| `<node>/write_state` | `String` (file path) → `Bool` | If 3D points have been accumulated, writes them as `surface.ply` in the same folder at `map_surface_save_resolution`. With `map_mesh_memory_mb`, also writes `keyframe_clouds.bin` and starts building the faces in the background (the answer does not wait for them; a save while one runs replaces it). Then writes the visual landmarks (keyframes collected from `visual_topic`, with their map poses) to the file. `false` if a write fails. map_catalog calls it with `<map folder>/slam_state.bin` when it saves a map (overwriting the `surface.ply` map_saver wrote just before) |
 | `<node>/load_state` | `String` (file path) → `Bool` | Reads that file as landmarks fixed in the map: in localization, passing near one (once a second, the three nearest) snaps the map pose to it, so the robot is localized right after a map load even with no wall in view. A missing file means no landmarks |
+| `<node>/list_plugins` | `String` (ignored) → `String` (JSON) | Per slot, the current plugin and the ones to choose from: `{"sampler": {"current": "…", "available": [{"name": "…", "description": "…"}]}, "matcher": {…}, "loop": {…}}` |
+| `<node>/set_plugin` | `String` (`slot=name`) → `String` (JSON) | Switch a plugin at runtime (the map and keyframes stay): `{"ok": true}` or `{"ok": false, "error": "…"}` |
 
 ### Camera-only notes (measured in simulation)
 
@@ -249,20 +301,20 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
     context, "cartographer_node",
     std::map<std::string, srf_engine::ParamValue>{
         {"mode", std::string("localization")},
-        {"translation_delta_cost_weight", 10.0},
-        {"rotation_delta_cost_weight", 10.0},
+        {"matcher.translation_delta_cost_weight", 10.0},
+        {"matcher.rotation_delta_cost_weight", 10.0},
     }));
 ```
 
 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) switches modes for you (`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). To switch directly, change `mode` via `cartographer_node/set_parameters`.
 
-Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_closures()` (loops closed on the current map).
+Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_stats()` (clouds seen, clouds dropped for lack of an odom pose, keyframes, keyframes with image features, loop searches done, waiting and dropped — also on `diagnostics` once a second as `<node>: loop`), `loop_closures()` (loops closed on the current map).
 
 ## Differences from ROS 2
 
-- Loop closure is smaller than cartographer's. Keyframes and submaps (`submap_length`) form a 2D pose graph, solved by a small Gauss-Newton optimizer on a background thread (`src/pose_graph.cpp`). Candidate loops are searched only around the current estimate (±0.6 m, ±20°), so a loop whose accumulated error is larger than that is not found; there is no global search over the whole map. Driving long distances in large areas can still bend the map when no loop closes.
+- Loop closure is smaller than cartographer's. Keyframes and submaps (`submap_length`) form a 2D pose graph, solved by a small Gauss-Newton optimizer on a background thread (`src/pose_graph.cpp`). Searches that fall behind wait in line, oldest first (up to 300), instead of being skipped; closers that need image features search at every keyframe, the others once a second. `SubmapLoopCloser` searches only around the current estimate (±0.6 m, ±20°), so a loop whose accumulated error is larger than that is not found; `ScanContextLoopCloser` · `MapClosuresLoopCloser` search the whole map by place recognition. Driving long distances in large areas can still bend the map when no loop closes.
 - Beyond cartographer_ros: a depth-camera point cloud matched with the scan (or alone), camera visual odometry with landmarks, a 3D surface map, and `wall_yaw_lock`.
-- Configuration is node parameters, not Lua files. Some parameter names (`translation_delta_cost_weight`, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`) mean the same as in cartographer.
+- Configuration is node parameters, not Lua files. Some parameter names (the last part of `matcher.translation_delta_cost_weight`, `linear_search_window`, `angular_search_window`, `min_score`, `motion_filter_max_*`) mean the same as in cartographer.
 - Localization mode is switched within a single node via the `mode` parameter (cartographer uses a pure localization config and a separate launch).
 - **The `initialpose` covariance sets the search window** (not something cartographer_ros does).
 
@@ -273,6 +325,7 @@ Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `reject
 - Without TF between the scan, body, and odom, it does nothing.
 - With `tf_smoothing`, **smaller** values follow more slowly (0.1 = 10% each time). But 0 means "no smoothing (immediate)", so behavior is discontinuous near 0.
 - Maps with a rotated origin won't match.
+- The faces of a saved map cover less than those of a running reconstruction node: on one real recording, 16 % of the node's surface (some desk tops among it) had no face within 6 cm in the saved file. The faces that are there agree (median 0.6 cm, 99 % within 5 cm). The cause is not known yet.
 
 ## Related docs
 
@@ -288,5 +341,7 @@ Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `reject
 - [`include/srf_cartographer/scan_matcher.hpp`](include/srf_cartographer/scan_matcher.hpp)
 - [`include/srf_cartographer/probability_grid.hpp`](include/srf_cartographer/probability_grid.hpp)
 - [`include/srf_cartographer/pose_graph.hpp`](include/srf_cartographer/pose_graph.hpp) · [`src/pose_graph.cpp`](src/pose_graph.cpp) (loop closure)
+- [`include/srf_cartographer/plugins/loop_closers.hpp`](include/srf_cartographer/plugins/loop_closers.hpp) · [`src/plugins/loop_closers.cpp`](src/plugins/loop_closers.cpp) · [`include/srf_cartographer/place_recognition.hpp`](include/srf_cartographer/place_recognition.hpp) · [`src/place_recognition.cpp`](src/place_recognition.cpp) (Scan Context, MapClosures)
 - [`include/srf_cartographer/visual_odometry.hpp`](include/srf_cartographer/visual_odometry.hpp) · [`src/visual_odometry.cpp`](src/visual_odometry.cpp)
+- [`include/srf_cartographer/hole_filling.hpp`](include/srf_cartographer/hole_filling.hpp) · [`src/hole_filling.cpp`](src/hole_filling.cpp) (filling holes in the published map and points) · [`include/srf_cartographer/map_mesh.hpp`](include/srf_cartographer/map_mesh.hpp) · [`src/map_mesh.cpp`](src/map_mesh.cpp) (faces on save)
 - Tests: [`tests/test_cartographer.cpp`](tests/test_cartographer.cpp)
