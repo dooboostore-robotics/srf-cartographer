@@ -94,7 +94,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   //   3D: 숫자는 내는 점과 저장하는 면 둘 다, full 은 저장하는 면만 (점만 보고는 못 본 곳과 통로를 가를 수 없다)
   //   두 파라미터의 validator 는 서로를 atomic 으로 본다 (validator 안에서는 다른 파라미터를 못 읽는다)
   fill_holes_3d_ = declare_parameter<std::string>(
-      "fill_holes_3d", "none",
+      "fill_holes_3d", "full",  // 채워서 저장하는 것이 기본: 채운 면은 파일에 filled 로 표시된다
       [this](const std::string& text) {
         if (text == "none" && squash_surface_) throw ParameterRejectedError("fill_holes_3d: fill_holes_2d 가 \"surface\" 인 동안은 \"none\" 으로 못 바꾼다 — 2D 의 모름을 채운 면으로 정한다. fill_holes_2d 를 먼저 바꾼다");
         if (text == "none" || fill_diameter(text) > 0.0) return true;
@@ -125,6 +125,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
   declare_parameter<std::string>("fill_holes_2d_initial", fill_holes_2d_.value(), msgs::rcl_interfaces::ParameterDescriptor{.read_only = true});
   // 3D 지도를 쌓으면 면도 저절로. 3D 지도를 다른 노드가 만드는 앱 (재구성 노드) 은 값을 주어 켠다
   map_mesh_memory_mb_ = declare_parameter<double>("map_mesh_memory_mb", map_surface_topic_.value().empty() ? 0.0 : 200.0, nonnegative);
+  occluded_clear_m_ = declare_parameter<double>("occluded_clear_m", 0.0, nonnegative);
   points_floor_slope_ = declare_parameter<double>("points_floor_slope", 0.0, [](const double& v) { return v >= 0.0 && v < 1.0; });
   body_clear_radius_ = declare_parameter<double>("body_clear_radius", 0.0, [](const double& v) { return v >= 0.0 && v < 2.0; });
   wall_yaw_lock_ = declare_parameter<bool>("wall_yaw_lock", false);
@@ -1181,7 +1182,7 @@ bool CartographerNode::save_clouds(const std::filesystem::path& folder) {
 }
 
 void CartographerNode::start_mesh(const std::filesystem::path& folder) {
-  MapMeshJob::Options options{folder, map_surface_resolution_.value(), fill_diameter(fill_holes_3d_.value()), std::nullopt, map_frame_.value(), fill_holes_3d_.value()};
+  MapMeshJob::Options options{folder, map_surface_resolution_.value(), fill_diameter(fill_holes_3d_.value()), std::nullopt, map_frame_.value(), fill_holes_3d_.value(), occluded_clear_m_.value()};
   if (squash_surface_) options.squash = std::pair(points_min_height_.value(), points_max_height_.value());
   logger().info("Cartographer: 지도 %s 의 면을 뒤에서 만든다 (칸 %.3f m)", folder.filename().c_str(), options.voxel);
   mesh_job_ = std::make_unique<MapMeshJob>(std::move(options));

@@ -1405,7 +1405,7 @@ SRF_TEST(fill_holes_parameters_explain_what_they_refuse) {
     }
   };
   for (const char* name : {"fill_holes_2d", "fill_holes_3d"}) {
-    CHECK_EQ(std::string("none"), std::get<std::string>(context.parameters().get("cartographer", name)));
+    CHECK_EQ(std::string(name) == "fill_holes_3d" ? "full" : "none", std::get<std::string>(context.parameters().get("cartographer", name)));
     CHECK_EQ(std::string(), reason(name, std::string("0.15")));
     for (const char* bad : {"", "0", "-0.1", "abc", "0.15m", "nan", "inf"}) CHECK(reason(name, std::string(bad)).find("0 보다 큰 지름") != std::string::npos);
     CHECK_EQ(std::string("0.15"), std::get<std::string>(context.parameters().get("cartographer", name)));  // 거절하면 앞의 값 그대로
@@ -1555,7 +1555,30 @@ SRF_TEST(fill_holes_3d_adds_no_obstacle_and_is_not_saved) {
   CHECK_EQ(0, near(saved, 2.03, 0.0, 0.3) + near(saved, 1.2, 0.0, 0.0));
   std::filesystem::remove_all(folder);
   context.parameters().set("cartographer", "fill_holes_3d", std::string("none"));
-  CHECK_EQ(off.size(), latest().size());
+  CHECK(off == latest());  // 기본 (full) 은 내는 점을 안 바꾼다
+}
+
+SRF_TEST(map_mesh_occluded_clear_decides_whether_a_moved_surface_stays) {  // 1.5 m 앞의 판이 1.2 m 로 다가왔다: 옛 판은 새 판 뒤라 다시는 안 꿰뚫린다
+  const auto file = (std::filesystem::temp_directory_path() / "srf_cartographer_occluded_test.bin").string();
+  std::vector<srf_engine::PackedKeyframeCloud> clouds;
+  for (int n = 0; n < 6; ++n) {
+    srf_engine::KeyframeCloud cloud;
+    cloud.stamp = n, cloud.angle_step = 0.01F, cloud.map_from_sensor.rotation.w = 1.0;
+    const float z = n < 3 ? 1.5F : 1.2F;
+    for (int i = -30; i < 30; ++i)
+      for (int j = -30; j < 30; ++j) cloud.points.push_back({(static_cast<float>(i) + 0.5F) * 0.01F * z, (static_cast<float>(j) + 0.5F) * 0.01F * z, z}), cloud.colors.push_back({90, 90, 90});
+    clouds.push_back(srf_engine::pack_keyframe_cloud(cloud));
+  }
+  CHECK(srf_engine::write_keyframe_clouds(file, clouds));
+  const auto near = [&file](double occluded_clear, float z) {
+    const auto mesh = srf_cartographer::build_map_mesh(file, 0.02, 0.0, occluded_clear, [](double) { return true; });
+    return mesh ? std::count_if(mesh->vertices.begin(), mesh->vertices.end(), [z](const auto& p) { return std::abs(p[2] - z) < 0.03F && std::abs(p[0]) < 0.25F && std::abs(p[1]) < 0.25F; }) : -1;
+  };
+  CHECK(near(0.0, 1.2F) > 100);
+  CHECK(near(0.0, 1.5F) > 100);
+  CHECK(near(1.5, 1.2F) > 100);
+  CHECK_EQ(0, near(1.5, 1.5F));
+  std::filesystem::remove(file);
 }
 
 namespace {
@@ -1597,6 +1620,23 @@ SRF_TEST(squash_into_map_decides_only_unknown_cells_by_the_height_of_the_faces) 
   CHECK(read_pixels(folder, 40) == wanted);
   CHECK_EQ(std::size_t{6}, cells.floor);
   CHECK_EQ(std::size_t{8}, cells.objects);
+
+  // 구멍을 메운 면 (끝의 filled 개) 은 짐작이다: 벽도 바닥도 못 만들고, 물건 높이를 지나면 본 바닥도 빈 칸으로 못 적게만 한다
+  write_map(folder, 10, 4, 1.0, 2.0, std::string(40, U));
+  mesh = {};
+  quad({1.01F, 2.01F, 0.02F}, {1.19F, 2.01F, 0.02F}, {1.19F, 2.04F, 0.02F}, {1.01F, 2.04F, 0.02F});  // 본 바닥: x 0–3 칸
+  quad({1.16F, 2.01F, 0.5F}, {1.19F, 2.01F, 0.5F}, {1.19F, 2.04F, 0.5F}, {1.16F, 2.04F, 0.5F});      // 본 물건: x 3 칸
+  const std::size_t measured = mesh.faces.triangles.size();
+  quad({1.11F, 2.01F, 0.6F}, {1.29F, 2.01F, 0.6F}, {1.29F, 2.04F, 0.6F}, {1.11F, 2.04F, 0.6F});      // 메운 벽: 본 바닥 위 (x 2), 본 물건 위 (x 3), 못 본 곳 (x 4–5)
+  quad({1.31F, 2.01F, 0.02F}, {1.49F, 2.01F, 0.02F}, {1.49F, 2.04F, 0.02F}, {1.31F, 2.04F, 0.02F});  // 메운 바닥뿐: x 6–9 칸
+  mesh.faces.filled = mesh.faces.triangles.size() - measured;
+  const auto careful = srf_cartographer::squash_into_map((folder / "map.yaml").string(), mesh, 0.1, 2.0);
+  std::string expected(40, U);
+  expected[30] = expected[31] = F, expected[33] = W;
+  CHECK(read_pixels(folder, 40) == expected);
+  CHECK_EQ(std::size_t{2}, careful.floor);
+  CHECK_EQ(std::size_t{1}, careful.objects);
+
   std::ofstream(folder / "map.pgm") << "P5\n10 4\n255\nshort";
   CHECK_THROWS_AS(srf_cartographer::squash_into_map((folder / "map.yaml").string(), mesh, 0.1, 2.0), std::runtime_error);
   std::filesystem::remove_all(folder);
@@ -1611,7 +1651,8 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
     options.time_source = time;
     srf_engine::Context context(options);
     std::map<std::string, srf_engine::ParamValue> parameters{{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
-                                                             {"points_max_height", 2.0}, {"points_max_range", 5.0}, {"fill_holes_3d", fill}, {"fill_holes_2d", std::string(fill == "none" ? "none" : "surface")}};
+                                                             {"points_max_height", 2.0}, {"points_max_range", 5.0}};
+    if (!fill.empty()) parameters["fill_holes_3d"] = fill, parameters["fill_holes_2d"] = std::string(fill == "none" ? "none" : "surface");  // "" = 기본값
     parameters.insert(surface.begin(), surface.end());
     srf_cartographer::CartographerNode cartographer(context, "cartographer", parameters);
     srf_engine::Node client(context, "cartographer_client");
@@ -1709,6 +1750,10 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
   CHECK_EQ(0.0, open.filled);
   const auto column = [&folder](double x, double y) { return static_cast<unsigned char>(read_pixels(folder, 3600)[static_cast<std::size_t>((59 - static_cast<int>((y + 1.0) / 0.05)) * 60 + static_cast<int>(x / 0.05))]); };
   CHECK_EQ(205, static_cast<int>(column(2.03, 0.8)));  // fill_holes_2d 가 none: 모름 그대로
+  walk({{"map_mesh_memory_mb", 50.0}}, true, "", folder, few);  // 기본: 면은 빈틈없이 채워 저장하고 (채운 것은 표시), 2D 지도는 그대로
+  CHECK((srf_engine::read_ply_faces((folder / "surface.ply").string()).fill == "full"));
+  CHECK(faces().filled > 0.1);
+  CHECK(read_pixels(folder, 3600) == std::string(3600, static_cast<char>(205)));
   walk({{"map_mesh_memory_mb", 50.0}}, true, "0.3", folder, few);
   const auto patched = faces();
   CHECK((srf_engine::read_ply_faces((folder / "surface.ply").string()).fill == "0.3"));  // 무엇으로 채웠는지 지도에 남는다

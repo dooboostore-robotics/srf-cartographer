@@ -151,6 +151,7 @@ class CartographerNode final : public srf_engine::Node {
     srf_engine::PackedKeyframeCloud packed;
   };
   srf_engine::Parameter<double> map_mesh_memory_mb_;
+  srf_engine::Parameter<double> occluded_clear_m_;  // 면을 만들 때 다시 본 면 뒤 이만큼 (m) 의 옛 면을 지운다. 0 = 안 지운다 (벽 뒤로 본 바닥이 남는다). 물건이 움직이는 로봇은 1.5
   std::shared_ptr<const RawCloud> raw_cloud_;  // 마지막 구름, keyframe 이 가져가면 빈다 (mutex_)
   std::vector<KeptCloud> kept_clouds_;         // (mutex_)
   std::size_t kept_bytes_ = 0;                 // (mutex_)

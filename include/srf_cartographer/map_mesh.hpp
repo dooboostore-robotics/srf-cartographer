@@ -24,11 +24,13 @@ struct MapMesh {
 };
 
 // voxel: 칸 (m). fill: 이보다 작은 구멍을 채운다 (지름 m, 0 = 안 채운다, 무한 = 못 본 곳까지 다 — 재구성 노드의 fill_holes 처럼).
+//   occluded_clear: > 0 이면 다시 본 면보다 이만큼 (m) 뒤까지의 옛 면을 지운다 (재구성 노드의 occluded_clear_m 과 같은 뜻).
 //   clouds: keyframe_clouds.bin (한 장씩 읽는다). proceed(0 ~ 1 진행) 가 false 를 주면 그만두고 nullopt. 카메라의 장 (angle_step > 0) 만 쓴다 — 하나도 없으면 빈 메시
-[[nodiscard]] std::optional<MapMesh> build_map_mesh(const std::string& clouds, double voxel, double fill, const std::function<bool(double)>& proceed);
+[[nodiscard]] std::optional<MapMesh> build_map_mesh(const std::string& clouds, double voxel, double fill, double occluded_clear, const std::function<bool(double)>& proceed);
 
-// 저장한 2D 지도 (map_saver 가 적은 map.yaml · 그 pgm) 의 모름 칸만 면의 높이로 정한다 — 구름을 바닥에 눌러 담는 것과 같은 규칙:
-//   low ~ high (m) 에 면이 있으면 벽 · 물건, 그런 것이 없고 바닥 높이 (−low ~ low) 의 면만 있으면 빈 칸, 면이 없으면 모름 그대로. 본 칸 (벽 · 빈 칸) 은 안 바꾼다.
+// 저장한 2D 지도 (map_saver 가 적은 map.yaml · 그 pgm) 의 모름 칸만 '본 면' 의 높이로 정한다:
+//   low ~ high (m) 에 본 면이 있으면 벽 · 물건, 거기에 아무 면도 없고 바닥 높이 (−low ~ low) 에 본 면이 있으면 빈 칸, 나머지는 모름 그대로. 본 칸 (벽 · 빈 칸) 은 안 바꾼다.
+//   구멍을 메운 면은 짐작이라 벽도 빈 칸도 못 만든다. low ~ high 를 지나면 '거기에 무엇이 있을지 모른다' 는 뜻으로, 그 칸을 빈 칸으로 적는 것만 막는다
 //   임시 파일에 쓰고 이름을 바꾼다. 못 읽거나 못 쓰면 std::runtime_error (까닭)
 struct SquashedCells {
   std::size_t objects = 0, floor = 0;  // 새로 정한 칸
@@ -46,6 +48,7 @@ class MapMeshJob {
     std::optional<std::pair<double, double>> squash;
     std::string frame = "map";
     std::string fill_holes = {};  // fill 이 된 설정의 글: surface.ply 에 적는다
+    double occluded_clear = 0.0;
   };
   explicit MapMeshJob(Options options);
   // 그만둔다. 한 장 쌓는 틈마다 멈추지만 면을 뽑는 마지막 단계는 도중에 못 멈춘다: 2 초까지만 기다리고, 넘으면 놓아 둔다 (자기 것만 쓰고, 끝나도 아무것도 안 적는다)

@@ -32,7 +32,6 @@ namespace pcr = srf_point_cloud_reconstruction;
 
 constexpr double kMeshRange = 4.0;   // m: 이보다 먼 깊이는 면을 만들지 않고 비우는 데만 쓴다 (D435 의 잡음은 거리² 로 커진다)
 constexpr double kMeshClear = 10.0;  // m
-constexpr double kMeshOccluded = 1.5;  // m: 다시 본 면보다 이만큼 뒤의 옛 면은 지운다 (우리 앱의 재구성 노드와 같은 값)
 constexpr int kMeshSmooth = 10;
 
 // 솎아 둔 점은 이미 방향 칸마다 하나다: 그 칸 그대로 놓는다 (TsdfMap::view 로 다시 만들면 칸이 1.5 배 커진다. 실물 182236: 재구성 노드의 면과 중앙 0.6 cm, 다시 만들면 1.0 cm)
@@ -61,11 +60,11 @@ pcr::TsdfView view_of(const srf_engine::KeyframeCloud& cloud) {
 
 }  // namespace
 
-std::optional<MapMesh> build_map_mesh(const std::string& clouds, double voxel, double fill, const std::function<bool(double)>& proceed) {
+std::optional<MapMesh> build_map_mesh(const std::string& clouds, double voxel, double fill, double occluded_clear, const std::function<bool(double)>& proceed) {
   pcr::TsdfOptions options;
   options.voxel_size = voxel, options.truncation = std::max(0.04, 3.0 * voxel);
   options.max_range = kMeshRange, options.clear_range = kMeshClear;
-  options.occluded_clear = kMeshOccluded;
+  options.occluded_clear = occluded_clear;
   options.device = "cpu";
   pcr::TsdfMap map(options);
   const bool full = std::isinf(fill);
@@ -106,31 +105,34 @@ SquashedCells squash_into_map(const std::string& yaml, const MapMesh& mesh, doub
   const auto width = srf_engine::strings::to_int(word()).value_or(0), height = srf_engine::strings::to_int(word()).value_or(0);
   if (kind != "P5" || word() != "255" || width <= 0 || height <= 0 || width > 100000 || height > 100000 || bytes.size() - std::min(++at, bytes.size()) != static_cast<std::size_t>(width * height)) fail("pgm 의 꼴이 틀렸다");
 
-  std::vector<std::uint8_t> seen(static_cast<std::size_t>(width * height), 0);  // 1 = 바닥 높이, 2 = 물건 높이 (이긴다)
-  const auto mark = [&](double x, double y, double z) {
+  enum : std::uint8_t { kFloor = 1, kGuessed = 2, kObject = 4 };  // 본 바닥 · 메운 면이 물건 높이 · 본 물건. 메운 바닥은 아무것도 말하지 않는다
+  std::vector<std::uint8_t> faces(static_cast<std::size_t>(width * height), 0);
+  const auto mark = [&](double x, double y, double z, bool filled) {
     const auto i = static_cast<long long>(std::floor((x - x0) / resolution)), j = static_cast<long long>(std::floor((y - y0) / resolution));
     if (i < 0 || j < 0 || i >= width || j >= height || z < -low || z > high) return;
-    auto& cell = seen[static_cast<std::size_t>(j * width + i)];
-    cell = std::max<std::uint8_t>(cell, z >= low ? 2 : 1);
+    faces[static_cast<std::size_t>(j * width + i)] |= z >= low ? (filled ? kGuessed : kObject) : (filled ? 0 : kFloor);
   };
-  for (const auto& triangle : mesh.faces.triangles) {
+  for (std::size_t n = 0; n < mesh.faces.triangles.size(); ++n) {
+    const auto& triangle = mesh.faces.triangles[n];
+    const bool filled = n + mesh.faces.filled >= mesh.faces.triangles.size();  // 채운 면은 끝에 모여 있다
     const auto &a = mesh.vertices[triangle[0]], &b = mesh.vertices[triangle[1]], &c = mesh.vertices[triangle[2]];
     const auto length = [](const auto& p, const auto& q) { return std::hypot(double{p[0]} - q[0], double{p[1]} - q[1], double{p[2]} - q[2]); };
     const int steps = std::max(1, static_cast<int>(std::ceil(3.0 * std::max({length(a, b), length(b, c), length(c, a)}) / resolution)));  // 칸의 1/3 마다 찍는다
     for (int u = 0; u <= steps; ++u)
       for (int v = 0; u + v <= steps; ++v) {
         const double s = static_cast<double>(u) / steps, t = static_cast<double>(v) / steps;
-        mark(a[0] + s * (b[0] - a[0]) + t * (c[0] - a[0]), a[1] + s * (b[1] - a[1]) + t * (c[1] - a[1]), a[2] + s * (b[2] - a[2]) + t * (c[2] - a[2]));
+        mark(a[0] + s * (b[0] - a[0]) + t * (c[0] - a[0]), a[1] + s * (b[1] - a[1]) + t * (c[1] - a[1]), a[2] + s * (b[2] - a[2]) + t * (c[2] - a[2]), filled);
       }
   }
   SquashedCells out;
   for (long long j = 0; j < height; ++j)
     for (long long i = 0; i < width; ++i) {
       char& pixel = bytes[at + static_cast<std::size_t>((height - 1 - j) * width + i)];  // 그림은 위가 y 큰 쪽
-      const std::uint8_t cell = seen[static_cast<std::size_t>(j * width + i)];
-      if (pixel != kUnknown || cell == 0) continue;
-      pixel = cell == 2 ? kWall : kFree;
-      ++(cell == 2 ? out.objects : out.floor);
+      const std::uint8_t cell = faces[static_cast<std::size_t>(j * width + i)];
+      const bool object = (cell & kObject) != 0;
+      if (pixel != kUnknown || (!object && cell != kFloor)) continue;
+      pixel = object ? kWall : kFree;
+      ++(object ? out.objects : out.floor);
     }
   const std::string temp = image.string() + ".tmp";
   {
@@ -182,7 +184,7 @@ MapMeshJob::MapMeshJob(Options options) : folder_(options.folder), shared_(std::
     std::string text;
     bool failed = false;
     try {
-      const auto mesh = build_map_mesh((o.folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME).string(), o.voxel, o.fill, [&](double part) {
+      const auto mesh = build_map_mesh((o.folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME).string(), o.voxel, o.fill, o.occluded_clear, [&](double part) {
         shared->percent = static_cast<int>(100.0 * part);
         return !shared->stop.load();
       });
