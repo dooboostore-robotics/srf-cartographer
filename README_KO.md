@@ -253,6 +253,9 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `loop.mc_density_threshold` | double | `0.05` | 0 ≤ x < 1 | MapClosuresLoopCloser: 정규화 밀도가 이보다 작은 칸은 버린다 (원문 기본) |
 | `loop.mc_hamming_threshold` | int | `50` | 1~255 | MapClosuresLoopCloser: descriptor 짝의 hamming 거리 상한 (원문 기본, 256 bit) |
 | `loop.mc_min_inliers` | int | `6` | ≥ 2 | MapClosuresLoopCloser: 매칭으로 확인하기 전 RANSAC inlier 하한 |
+| `loop.visual_min_inliers` | int | `18` | ≥ 15 | VisualLoopCloser: loop 하나에 있어야 하는 맞은 영상 특징점 수 |
+| `loop.visual_robust_kernel` | double | `0.0` | ≥ 0 | VisualLoopCloser: loop 이음에 쓰는 강건 커널 DCS 의 Φ (0 = 끔). 오도메트리 사슬이나 다른 loop 와 크게 어긋나는 loop 는 푸는 동안 무게를 잃어 지도를 못 틀고 버려진다. 10 이면 거짓 loop 하나 (1 m · 10°) 도, 서로 맞는 거짓 여섯도 안 받는다. 대신 0.4–0.6 m 넘게 밀린 뒤의 **참** loop 도 안 받는다: 다시 올 때까지 그보다 덜 밀리는 오도메트리에서만 켠다 |
+| `loop.visual_confirm` | int | `0` | 0~5 | VisualLoopCloser: 바로 앞 keyframe 5 장 가운데 몇 장이 같은 곳을 같은 자세 (10 cm · 2°) 로 보아야 하나. 한 장만의 착각을 막고, 닮은 곳을 내내 본 것은 못 막는다. 한 장에만 보인 참 loop 도 잃는다 |
 
 ### 플러그인 (갈아끼우기)
 
@@ -262,7 +265,7 @@ srf-nav 의 planner · controller 와 같은 꼴: 자리마다 인터페이스 �
 |---|---|---|
 | `sampler` | 매칭에 쓸 점 고르기 | **`srf_cartographer::UniformSampler`** (고르게) · `srf_cartographer::EdgeSampler` (모서리 먼저) |
 | `matcher` | 점을 지도에 맞추기 | **`srf_cartographer::CorrelativeScanMatcher`** |
-| `loop` | loop 찾기 · 자세 그래프 | **`srf_cartographer::SubmapLoopCloser`** (지금 추정 둘레) · `srf_cartographer::ScanContextLoopCloser` · `srf_cartographer::MapClosuresLoopCloser` (지도 전체에서 자리 알아보기 — 아래) · `srf_cartographer::NoLoopCloser` (끔) |
+| `loop` | loop 찾기 · 자세 그래프 | **`srf_cartographer::SubmapLoopCloser`** (지금 추정 둘레) · `srf_cartographer::ScanContextLoopCloser` · `srf_cartographer::MapClosuresLoopCloser` (지도 전체에서 자리 알아보기 — 아래) · `srf_cartographer::VisualLoopCloser` (색 점구름의 특징점으로 지도 전체에서) · `srf_cartographer::NoLoopCloser` (끔) |
 
 #### 자리 알아보기 loop
 
@@ -309,7 +312,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 
 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) 가 모드를 대신 바꿔 준다(`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). 직접 바꾸려면 `cartographer_node/set_parameters` 로 `mode` 를 바꾼다.
 
-상태: `mode()`, `slam_status()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_stats()`(본 구름, 그 시각의 odom 이 없어 버린 구름, keyframe, 영상 특징이 있는 keyframe, 한 · 기다리는 · 버린 loop 찾기 — 1 초마다 `diagnostics` 에도 `<노드>: loop` 로), `loop_closures()`(이번 지도에서 닫은 loop 수).
+상태: `mode()`, `slam_status()`, `scans()`(채택된 scan 수), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_stats()`(본 구름, 그 시각의 odom 이 없어 버린 구름, keyframe, 영상 특징이 있는 keyframe, 한 · 기다리는 · 버린 loop 찾기, 찾았지만 크게 어긋나 버린 loop (`loop_rejected`, 1 m 에 한 번까지 경고로도 적는다) — 1 초마다 `diagnostics` 에도 `<노드>: loop` 로), `loop_closures()`(이번 지도에서 닫은 loop 수).
 
 ## ROS 2 와 다른 점
 

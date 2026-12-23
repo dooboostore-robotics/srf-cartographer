@@ -421,7 +421,7 @@ CartographerNode::LoopStats CartographerNode::loop_stats() const {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     out.clouds = clouds_, out.clouds_without_pose = clouds_without_pose_;
-    out.keyframes = keyframes_.size(), out.closed = loop_closures_, out.attempts = loop_attempts_;
+    out.keyframes = keyframes_.size(), out.closed = loop_closures_, out.rejected = loop_rejected_, out.attempts = loop_attempts_;
     out.visual_keyframes = static_cast<std::size_t>(std::count_if(keyframes_.begin(), keyframes_.end(), [](const auto& frame) { return frame->visual != nullptr; }));
   }
   std::lock_guard<std::mutex> lock(loop_mutex_);
@@ -441,7 +441,7 @@ void CartographerNode::publish_status() {
   reported_lost_ = lost;
   status.values = {{"clouds", std::to_string(stats.clouds)}, {"clouds_without_pose", std::to_string(stats.clouds_without_pose)}, {"keyframes", std::to_string(stats.keyframes)},
                    {"visual_keyframes", std::to_string(stats.visual_keyframes)}, {"loop_attempts", std::to_string(stats.attempts)}, {"loop_waiting", std::to_string(stats.waiting)},
-                   {"loop_dropped", std::to_string(stats.dropped)}, {"loop_closures", std::to_string(stats.closed)}};
+                   {"loop_dropped", std::to_string(stats.dropped)}, {"loop_closures", std::to_string(stats.closed)}, {"loop_rejected", std::to_string(stats.rejected)}};
   msgs::DiagnosticArray array;
   array.header.stamp = now();
   array.status.push_back(std::move(status));
@@ -484,7 +484,7 @@ void CartographerNode::set_mode(const std::string& mode) {
     submaps_.clear();
     submap_travel_ = 0.0;
     loop_edges_.clear();
-    loop_closures_ = 0;
+    loop_closures_ = loop_rejected_ = 0;
     ++keyframe_generation_;
     raw_cloud_.reset(), kept_clouds_.clear(), kept_bytes_ = 0, kept_spacing_ = 0.0;
     surface_.clear();  // 새 지도 · 위치 잡기 · 쉼: 쌓던 3D 는 버린다 (빈 것을 내 costmap · viz 에 남은 것을 지운다 — 저장은 그 전에 끝났다)
@@ -1435,7 +1435,12 @@ bool CartographerNode::try_close_loop(std::size_t keyframe, std::uint64_t genera
     closer = loop_.current, resolution = resolution_.value();
   }
   const auto solve_start = std::chrono::steady_clock::now();
-  auto closure = closer->find(LoopInput{frames, poses, submaps, loops, resolution});
+  std::size_t rejected = 0;
+  auto closure = closer->find(LoopInput{frames, poses, submaps, loops, resolution, &rejected});
+  if (rejected > 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (generation == keyframe_generation_) loop_rejected_ += rejected;
+  }
   if (!closure) return false;
   const std::size_t k = frames.size() - 1, n = frames.size(), anchor = closure->anchor;
   const double score = closure->score;

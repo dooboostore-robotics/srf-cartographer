@@ -255,6 +255,9 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `loop.mc_density_threshold` | double | `0.05` | 0 ≤ x < 1 | MapClosuresLoopCloser: normalized density below this is dropped (paper default) |
 | `loop.mc_hamming_threshold` | int | `50` | 1~255 | MapClosuresLoopCloser: max Hamming distance of a descriptor match (paper default, 256-bit) |
 | `loop.mc_min_inliers` | int | `6` | ≥ 2 | MapClosuresLoopCloser: RANSAC inliers a candidate needs before the matcher checks it |
+| `loop.visual_min_inliers` | int | `18` | ≥ 15 | VisualLoopCloser: matched image features a loop needs |
+| `loop.visual_robust_kernel` | double | `0.0` | ≥ 0 | VisualLoopCloser: Φ of the DCS robust kernel on loop edges (0 = off). A loop that disagrees strongly with the odometry chain or the other loops loses its weight while solving, cannot bend the map, and is dropped. At 10 a lone false loop (1 m, 10°) and six false ones that agree with each other are refused, but so is a **true** loop after more than about 0.4–0.6 m of drift: turn it on only when the odometry drifts less than that between revisits |
+| `loop.visual_confirm` | int | `0` | 0~5 | VisualLoopCloser: how many of the 5 keyframes just before must see the same place at the same pose (10 cm, 2°). Stops a mistake made by one frame, not a look-alike place seen for a while; also loses true loops seen by one frame only |
 
 ### Plugins (swappable)
 
@@ -264,7 +267,7 @@ Same shape as srf-nav's planners and controllers: one interface per slot (`inclu
 |---|---|---|
 | `sampler` | Picks the points used for matching | **`srf_cartographer::UniformSampler`** (evenly) · `srf_cartographer::EdgeSampler` (corners first) |
 | `matcher` | Fits the points to the map | **`srf_cartographer::CorrelativeScanMatcher`** |
-| `loop` | Finds loops · solves the pose graph | **`srf_cartographer::SubmapLoopCloser`** (near the current estimate) · `srf_cartographer::ScanContextLoopCloser` · `srf_cartographer::MapClosuresLoopCloser` (place recognition over the whole map, see below) · `srf_cartographer::NoLoopCloser` (off) |
+| `loop` | Finds loops · solves the pose graph | **`srf_cartographer::SubmapLoopCloser`** (near the current estimate) · `srf_cartographer::ScanContextLoopCloser` · `srf_cartographer::MapClosuresLoopCloser` (place recognition over the whole map, see below) · `srf_cartographer::VisualLoopCloser` (features of the coloured cloud over the whole map) · `srf_cartographer::NoLoopCloser` (off) |
 
 #### Place recognition loop closers
 
@@ -311,7 +314,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 
 [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) switches modes for you (`map_catalog/mapping` → `mapping`, `map_catalog/load` → `localization`). To switch directly, change `mode` via `cartographer_node/set_parameters`.
 
-Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_stats()` (clouds seen, clouds dropped for lack of an odom pose, keyframes, keyframes with image features, loop searches done, waiting and dropped — also on `diagnostics` once a second as `<node>: loop`), `loop_closures()` (loops closed on the current map).
+Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `rejected()`, `localized()`, `map_cells()`, `map_to_odom()`, `loop_stats()` (clouds seen, clouds dropped for lack of an odom pose, keyframes, keyframes with image features, loop searches done, waiting and dropped, loops found but rejected for disagreeing (`loop_rejected`, each also logged as a warning at most once a metre) — also on `diagnostics` once a second as `<node>: loop`), `loop_closures()` (loops closed on the current map).
 
 ## Differences from ROS 2
 

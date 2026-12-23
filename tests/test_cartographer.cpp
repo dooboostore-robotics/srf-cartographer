@@ -1193,6 +1193,92 @@ SRF_TEST(place_loop_closers_do_not_close_a_similar_looking_corridor) {
   CHECK(place_test::closures(map_closures, run).empty());
 }
 
+namespace visual_loop_test {
+// 2.4 m 네모를 돈다. 방의 점 1200 개 (무늬는 저마다 다름) 가운데 앞 ±45° · 4 m 안의 것이 특징점. lie(k) 가 있으면 그 장은 그만큼 옆에서 본 것처럼 그린다 (닮은 다른 곳)
+struct Run {
+  std::vector<std::shared_ptr<const srf_cartographer::Keyframe>> frames;
+  std::vector<Pose2> poses;
+  std::vector<srf_cartographer::Submap> submaps;
+};
+Run walk(std::size_t count, const std::function<std::optional<Pose2>(std::size_t)>& lie, const std::function<bool(std::size_t)>& sees) {
+  std::uint64_t state = 7;
+  const auto bits = [&state] { state ^= state << 13, state ^= state >> 7, state ^= state << 17; return state; };
+  const auto between = [&bits](double low, double high) { return low + (high - low) * static_cast<double>(bits() >> 11) / 9007199254740992.0; };
+  std::vector<std::pair<std::array<double, 3>, std::array<std::uint64_t, 4>>> room;
+  for (int i = 0; i < 1200; ++i) room.push_back({{between(-2.0, 4.4), between(-2.0, 4.4), between(0.0, 2.0)}, {bits(), bits(), bits(), bits()}});
+  Run run;
+  Pose2 at{0.0, 0.0, 0.0};
+  for (std::size_t k = 0; k < count; ++k) {
+    auto frame = std::make_shared<srf_cartographer::Keyframe>();
+    if (k > 0) {
+      const Pose2 step = k % 28 >= 24 ? Pose2{0.0, 0.0, std::numbers::pi / 8.0} : Pose2{0.1, 0.0, 0.0};  // 변 24 걸음, 모퉁이 4 걸음
+      at = srf_cartographer::compose(at, step);
+      frame->from_previous = step, frame->chained = true;
+    }
+    if (k % 14 == 0) run.submaps.push_back({at, std::make_shared<srf_cartographer::ProbabilityGrid>(0.05), k, 0, nullptr, {}});
+    ++run.submaps.back().count;
+    frame->stamp = 0.2 * static_cast<double>(k), frame->submap = run.submaps.size() - 1;
+    frame->local = srf_cartographer::compose(srf_cartographer::inverse(run.submaps.back().pose), at);
+    if (sees(k)) {
+      auto view = std::make_shared<srf_cartographer::VisualFrame>();
+      view->eye = {0.0, 0.0, 1.0};
+      const Pose2 from = srf_cartographer::inverse(srf_cartographer::compose(at, lie(k).value_or(Pose2{0.0, 0.0, 0.0})));
+      for (const auto& [p, code] : room) {
+        const Pose2 q = srf_cartographer::compose(from, Pose2{p[0], p[1], 0.0});
+        const double far = std::sqrt(q[0] * q[0] + q[1] * q[1] + (p[2] - 1.0) * (p[2] - 1.0));
+        if (q[0] > 0.3 && std::abs(q[1]) < q[0] && far < 4.0) view->features.push_back({{q[0], q[1], p[2]}, {q[0] / far, q[1] / far, (p[2] - 1.0) / far}, code});
+      }
+      frame->visual = std::move(view);
+    }
+    run.frames.push_back(std::move(frame)), run.poses.push_back(at);
+  }
+  return run;
+}
+// keyframe 하나씩 늘리며 찾는다 (노드처럼 받은 이음을 다음에 넘긴다). 닫은 수와, 지도가 가장 많이 옮겨진 만큼 (사슬이 정확하니 0 이어야 맞다)
+std::pair<std::size_t, double> closures(const Run& run, double kernel, std::int64_t confirm, std::size_t* rejected = nullptr) {
+  srf_engine::Context context;
+  srf_engine::Node node(context, "loop_host");
+  srf_cartographer::VisualLoopCloser closer;
+  closer.configure(node, "loop");
+  context.parameters().set("loop_host", "loop.visual_robust_kernel", srf_engine::ParamValue{kernel});
+  context.parameters().set("loop_host", "loop.visual_confirm", srf_engine::ParamValue{confirm});
+  std::vector<srf_cartographer::PoseGraphEdge> loops;
+  std::size_t closed = 0;
+  double worst = 0.0;
+  for (std::size_t k = 20; k < run.frames.size(); ++k) {
+    std::vector<srf_cartographer::Submap> submaps(run.submaps.begin(), run.submaps.begin() + static_cast<std::ptrdiff_t>(run.frames[k]->submap + 1));
+    auto closure = closer.find(srf_cartographer::LoopInput{{run.frames.begin(), run.frames.begin() + static_cast<std::ptrdiff_t>(k + 1)},
+                                                          {run.poses.begin(), run.poses.begin() + static_cast<std::ptrdiff_t>(k + 1)}, submaps, loops, 0.05, rejected});
+    if (!closure) continue;
+    ++closed, loops = closure->loops;
+    for (std::size_t i = 0; i <= k; ++i) worst = std::max(worst, std::hypot(closure->optimized[i][0] - run.poses[i][0], closure->optimized[i][1] - run.poses[i][1]));
+  }
+  return {closed, worst};
+}
+}  // namespace visual_loop_test
+
+SRF_TEST(visual_loop_closer_is_not_bent_by_false_loops) {
+  using namespace visual_loop_test;
+  const Pose2 wrong{1.0, 0.0, 10.0 * std::numbers::pi / 180.0};
+  const auto never = [](std::size_t) { return std::optional<Pose2>{}; };
+  // 처음 20 장과 한 바퀴 (112 장) 뒤만 본다
+  const auto honest = walk(125, never, [](std::size_t k) { return k < 20 || k >= 112; });
+  const auto lone = walk(125, [&](std::size_t k) { return k == 118 ? std::optional(wrong) : std::nullopt; }, [](std::size_t k) { return k < 20 || k == 118; });
+  const auto six = walk(125, [&](std::size_t k) { return k >= 116 ? std::optional(wrong) : std::nullopt; }, [](std::size_t k) { return k < 20 || (k >= 116 && k < 122); });
+  const auto off = closures(lone, 0.0, 0);
+  CHECK(off.first == 1 && off.second > 0.5);  // 둘 다 끄면 거짓 하나가 지도를 크게 튼다 — 이 시험이 뜻이 있다
+  CHECK_EQ(0U, closures(lone, 0.0, 1).first);  // 확인: 한 장만의 착각
+  CHECK(closures(six, 0.0, 1).first > 0);      // 확인은 서로 맞는 거짓을 못 막는다
+  std::size_t rejected = 0;
+  CHECK_EQ(0U, closures(lone, 10.0, 0, &rejected).first);
+  CHECK_EQ(1U, rejected);  // 버린 것은 센다
+  CHECK_EQ(0U, closures(six, 10.0, 0).first);  // 그것은 커널이 막는다
+  const auto plain = closures(honest, 0.0, 0), robust = closures(honest, 10.0, 1);
+  CHECK(plain.first > 0);
+  CHECK_EQ(plain.first, robust.first);  // 참 loop 는 그대로 닫는다
+  CHECK(robust.second < 0.01);
+}
+
 // ring key 후보 고르기를 keyframe 10000 개에 다 재도 얼마인가 (GPU 로 옮길지 정하려고 잰다)
 SRF_TEST(scan_context_ring_key_search_is_cheap_on_cpu) {
   std::vector<srf_cartographer::ScanContext> all(10000);

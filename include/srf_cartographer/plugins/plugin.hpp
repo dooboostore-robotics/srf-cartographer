@@ -83,6 +83,7 @@ struct LoopInput {
   const std::vector<Submap>& submaps;
   const std::vector<PoseGraphEdge>& loops;  // 지금까지 받아들인 loop
   double resolution;
+  std::size_t* rejected = nullptr;  // 와 본 곳을 찾고도 (크게 어긋나서) 버렸으면 하나 올린다
 };
 struct LoopClosure {
   std::vector<Pose2> optimized;

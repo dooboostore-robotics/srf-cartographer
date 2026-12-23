@@ -24,6 +24,9 @@ constexpr double kLoopRepeatTravel = 1.0;  // m: loop 를 닫은 뒤 이만큼 �
 constexpr double kLoopMinSpread = 0.1;     // m: 맞출 점이 이보다 얇은 띠 (한 직선) 면 loop 로 안 쓴다
 constexpr double kLoopDriftBase = 0.1, kLoopDriftPerMeter = 0.05;  // 한 번에 옮길 수 있는 양 = base + 고리 길이 × per meter
 constexpr double kLoopDriftBaseAngle = 2.0 * kDeg, kLoopDriftAnglePerMeter = 1.0 * kDeg;
+constexpr int kKernelIterations = 30;      // 강건 커널은 무게가 같이 바뀌어 10 번으로는 덜 풀린다
+constexpr std::size_t kConfirmReach = 5;   // 영상 loop 의 확인: 바로 앞 이만큼의 keyframe 에서
+constexpr double kConfirmLinear = 0.10, kConfirmAngular = 2.0 * kDeg;
 constexpr double kLoopGateLinear = 0.15, kLoopGateAngular = 5.0 * kDeg;  // 풀고 나서도 이보다 어긋난 loop 는 틀린 것
 
 // 자리 알아보기 (ScanContext · MapClosures) 의 값
@@ -73,7 +76,8 @@ std::vector<double> travel_of(const std::vector<Pose2>& poses) {  // 처음부�
 // 저장하는 loop 이음의 묶음 마디 = kSubmapNode + s: keyframe 수 (n) 가 늘어도 같은 묶음을 가리킨다 — 풀 때만 n + s 로
 constexpr std::size_t kSubmapNode = std::size_t{1} << 40;
 
-std::optional<std::vector<Pose2>> solve(const LoopInput& input, std::vector<PoseGraphEdge>& loops) {
+// kernel: 0 보다 크면 loop 이음에 강건 커널 (PoseGraphEdge::kernel) — 사슬이나 다른 loop 와 크게 어긋나는 새 loop 는 지도를 못 움직이고, 그래서 어긋난 채 남아 버려진다
+std::optional<std::vector<Pose2>> solve(const LoopInput& input, std::vector<PoseGraphEdge>& loops, double kernel = 0.0) {
   const auto& frames = input.frames;
   const std::size_t n = frames.size();
   const auto graph = [n](PoseGraphEdge edge) {
@@ -94,9 +98,9 @@ std::optional<std::vector<Pose2>> solve(const LoopInput& input, std::vector<Pose
   std::vector<PoseGraphEdge> doubted;  // 새 loop 와 어긋나 잠시 뺀, 점수가 더 낮은 예전 loop
   for (int attempt = 0; attempt < 2; ++attempt) {  // 풀고 나서도 크게 어긋난 loop 는 틀린 것 — 빼고 한 번 더
     auto edges = fixed;
-    for (const auto& loop : loops) edges.push_back(graph(loop));
+    for (const auto& loop : loops) edges.push_back(graph(loop)), edges.back().kernel = kernel;
     optimized = start;
-    optimize_pose_graph(optimized, edges);
+    optimize_pose_graph(optimized, edges, kernel > 0.0 ? kKernelIterations : 10);
     if (bad(loops.back())) {  // 더 잘 맞은 (점수 높은) 쪽을 믿는다 — 조금 틀리게 닫힌 첫 loop 가 뒤의 맞는 것을 다 막았다 (2026-12-22 실물 34 m)
       const auto lower = std::stable_partition(loops.begin(), loops.end() - 1, [&](const PoseGraphEdge& old) { return old.score >= loops.back().score; });
       if (attempt > 0 || lower == loops.end() - 1) return std::nullopt;
@@ -380,6 +384,8 @@ void VisualLoopCloser::configure(srf_engine::Node& node, const std::string& slot
   LoopCloser::configure(node, slot);
   min_travel_ = shared_parameter<double>(node, slot + ".min_travel", 3.0, [](const double& v) { return v > 0.0; });
   min_inliers_ = node.declare_parameter<std::int64_t>(slot + ".visual_min_inliers", 18, [](const std::int64_t& v) { return v >= kVisualMinInliers; });
+  robust_kernel_ = node.declare_parameter<double>(slot + ".visual_robust_kernel", 0.0, [](const double& v) { return v >= 0.0 && std::isfinite(v); });
+  confirm_ = node.declare_parameter<std::int64_t>(slot + ".visual_confirm", 0, [](const std::int64_t& v) { return v >= 0 && v <= static_cast<std::int64_t>(kConfirmReach); });
 }
 
 std::optional<LoopClosure> VisualLoopCloser::find(const LoopInput& input) const {
@@ -410,15 +416,34 @@ std::optional<LoopClosure> VisualLoopCloser::find(const LoopInput& input) const 
   if (!found || found->inliers < min_inliers_.value()) return std::nullopt;
   const Pose2 step = compose(inverse(compose(inverse(poses[best]), poses[k])), found->motion);
   const double length = travel[k] - travel[best];
+  const auto reject = [&](const char* why) {
+    if (input.rejected != nullptr) ++*input.rejected;
+    if (!debug && warned_ >= 0.0 && std::abs(travel[k] - warned_) < 1.0) return;  // 같은 곳에서 장마다 적지 않는다
+    warned_ = travel[k];
+    node_->logger().warn("Cartographer: loop 버림 — keyframe %zu ↔ %zu (짝 %d) 가 %.2f m %.1f° 어긋난다 (고리 %.1f m): %s", best, k, found->inliers, std::hypot(step[0], step[1]), step[2] / kDeg, length, why);
+  };
   if (std::hypot(step[0], step[1]) > kPlaceDriftBase + kPlaceDriftPerMeter * length || std::abs(step[2]) > kPlaceDriftBaseAngle + kPlaceDriftAnglePerMeter * length) {
-    if (debug) node_->logger().info("LOOP 영상 %zu ↔ %zu: 옮길 양 %.2f m %.1f° 가 고리 %.1f m 의 밀림보다 크다 — 버림", best, k, std::hypot(step[0], step[1]), step[2] / kDeg, length);
+    reject("그 거리에 쌓일 수 있는 밀림보다 크다");
+    return std::nullopt;
+  }
+  // 확인: 바로 앞 keyframe 들도 그곳을 보고 같은 자리라고 하나 (한 장만의 착각을 거른다. 닮은 곳을 내내 본 것은 못 거른다)
+  std::int64_t agreed = 0;
+  for (std::size_t j = k; j-- > 0 && k - j <= kConfirmReach && agreed < confirm_.value();) {
+    if (!frames[j]->visual) continue;
+    const auto other = visual_motion(*frames[best]->visual, *frames[j]->visual, true);
+    if (!other) continue;
+    const Pose2 off = compose(inverse(compose(other->motion, compose(inverse(poses[j]), poses[k]))), found->motion);
+    agreed += std::hypot(off[0], off[1]) < kConfirmLinear && std::abs(off[2]) < kConfirmAngular;
+  }
+  if (agreed < confirm_.value()) {
+    reject("앞의 keyframe 들이 같은 말을 하지 않는다");
     return std::nullopt;
   }
   auto loops = input.loops;
   loops.push_back({best, k, found->motion, kPlaceLoopSigma, 1.0 + found->inliers});  // 지도로 맞춘 점수 (0 ~ 1) 보다 늘 믿고, 영상끼리는 짝이 많은 쪽
-  auto optimized = solve(input, loops);
+  auto optimized = solve(input, loops, robust_kernel_.value());
   if (!optimized) {
-    if (debug) node_->logger().info("LOOP 영상 %zu ↔ %zu (짝 %d): 풀고 나서도 어긋난다 — 버림", best, k, found->inliers);
+    reject("풀고 나서도 어긋난다");
     return std::nullopt;
   }
   return LoopClosure{std::move(*optimized), std::move(loops), frames[best]->submap, static_cast<double>(found->inliers)};

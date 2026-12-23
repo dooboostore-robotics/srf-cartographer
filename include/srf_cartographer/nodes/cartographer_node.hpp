@@ -63,7 +63,7 @@ class CartographerNode final : public srf_engine::Node {
   struct LoopStats {  // 어디서 새는지: 구름 → keyframe → 영상 특징이 있는 keyframe → loop 찾기 (diagnostics 로도 1 초마다)
     std::size_t clouds = 0, clouds_without_pose = 0;  // 본 구름 · 그중 그 시각의 odom 이 없어 버린 것
     std::size_t keyframes = 0, visual_keyframes = 0;  // 이번 지도
-    std::size_t attempts = 0, waiting = 0, dropped = 0, closed = 0;  // 찾기 · 밀려 기다리는 것 · 너무 밀려 버린 것 · 닫은 것
+    std::size_t attempts = 0, waiting = 0, dropped = 0, closed = 0, rejected = 0;  // 찾기 · 밀려 기다리는 것 · 너무 밀려 버린 것 · 닫은 것 · 찾았지만 크게 어긋나 버린 것 (keyframe 마다)
   };
   [[nodiscard]] LoopStats loop_stats() const;
   // 마지막 스캔이 콜백에 도착한 시각과 스캔 시각의 차 (시뮬레이션 초). 고배속에서
@@ -283,6 +283,7 @@ class CartographerNode final : public srf_engine::Node {
   std::vector<PoseGraphEdge> loop_edges_;                   // 받아들인 loop (mutex_)
   std::uint64_t keyframe_generation_ = 0;                   // 새 지도마다 늘린다 — 일하는 사이 지도가 바뀌면 결과를 버린다 (mutex_)
   double loop_tried_ = -1e9;                                // (mutex_)
+  std::size_t loop_rejected_ = 0;                           // (mutex_)
   std::size_t loop_closures_ = 0;                           // (mutex_)
   std::size_t clouds_ = 0, clouds_without_pose_ = 0, loop_attempts_ = 0;  // (mutex_)
   std::size_t reported_lost_ = 0;                           // 지난 진단까지 버린 수 (publish_status 만)

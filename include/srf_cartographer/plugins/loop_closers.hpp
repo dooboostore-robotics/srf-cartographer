@@ -90,8 +90,9 @@ class VisualLoopCloser final : public LoopCloser {
   [[nodiscard]] bool needs_visual() const override { return true; }
 
  private:
-  srf_engine::Parameter<double> min_travel_;
-  srf_engine::Parameter<std::int64_t> min_inliers_;
+  srf_engine::Parameter<double> min_travel_, robust_kernel_;
+  srf_engine::Parameter<std::int64_t> min_inliers_, confirm_;
+  mutable double warned_ = -1.0;  // 버렸다고 마지막으로 적은 곳 (걸은 거리, m)
 };
 
 // srf_cartographer::NoLoopCloser — loop 를 안 닫는다

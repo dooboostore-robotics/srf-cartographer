@@ -37,7 +37,12 @@ Linearized linearize(const std::vector<Pose2>& poses, const PoseGraphEdge& edge)
   out.e = {cz * ex + sz * ey, -sz * ex + cz * ey, wrap_angle(q[2] - p[2] - edge.measured[2])};
   out.a = Mat3{Vec3{-r00, -r01, cz * gx + sz * gy}, Vec3{-r10, -r11, -sz * gx + cz * gy}, Vec3{0.0, 0.0, -1.0}};
   out.b = Mat3{Vec3{r00, r01, 0.0}, Vec3{r10, r11, 0.0}, Vec3{0.0, 0.0, 1.0}};
-  for (int k = 0; k < 3; ++k) out.w[k] = 1.0 / (edge.sigma[k] * edge.sigma[k]);
+  double chi2 = 0.0;
+  for (int k = 0; k < 3; ++k) out.w[k] = 1.0 / (edge.sigma[k] * edge.sigma[k]), chi2 += out.w[k] * out.e[k] * out.e[k];
+  if (edge.kernel > 0.0) {
+    const double scale = std::min(1.0, 2.0 * edge.kernel / (edge.kernel + chi2));
+    for (double& w : out.w) w *= scale * scale;
+  }
   return out;
 }
 
