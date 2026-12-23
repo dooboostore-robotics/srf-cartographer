@@ -121,7 +121,8 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
         if (grid_ && !grid_->empty()) dirty_ = true;
       });
   squash_surface_ = fill_holes_2d_.value() == "surface";
-  map_mesh_memory_mb_ = declare_parameter<double>("map_mesh_memory_mb", 0.0, nonnegative);
+  // 3D 지도를 쌓으면 면도 저절로. 3D 지도를 다른 노드가 만드는 앱 (재구성 노드) 은 값을 주어 켠다
+  map_mesh_memory_mb_ = declare_parameter<double>("map_mesh_memory_mb", map_surface_topic_.value().empty() ? 0.0 : 200.0, nonnegative);
   points_floor_slope_ = declare_parameter<double>("points_floor_slope", 0.0, [](const double& v) { return v >= 0.0 && v < 1.0; });
   body_clear_radius_ = declare_parameter<double>("body_clear_radius", 0.0, [](const double& v) { return v >= 0.0 && v < 2.0; });
   wall_yaw_lock_ = declare_parameter<bool>("wall_yaw_lock", false);

@@ -137,7 +137,7 @@ class CartographerNode final : public srf_engine::Node {
     std::uint32_t keyframe;
   };
   std::unordered_map<std::uint64_t, SurfaceCell> surface_;  // (mutex_)
-  // 3D 재료 (map_mesh_memory_mb > 0): keyframe 마다 그때의 구름을 줄여 갖고 있다가 write_state 때 고친 자세와 함께 지도 폴더의 keyframe_clouds.bin 으로 적는다 —
+  // 3D 재료 (map_mesh_memory_mb > 0 — map_surface_topic 을 켜면 기본 200): keyframe 마다 그때의 구름을 줄여 갖고 있다가 write_state 때 고친 자세와 함께 지도 폴더의 keyframe_clouds.bin 으로 적는다 —
   //   면을 만드는 노드가 없던 로봇의 지도도 나중에 · 다른 PC 에서 면을 만들 수 있다. 디스크로 흘리지 않는다: 저장하지 않고 끝나면 남는 파일이 없다
   struct RawCloud {
     srf_engine::msgs::PointCloud2 cloud;

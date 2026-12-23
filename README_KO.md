@@ -102,7 +102,7 @@ flowchart TD
 - 셀은 필요할 때만 만든다. 모르는 셀의 확률은 0.5 다.
 - map 메시지로 publish 할 때는 건드린 셀을 모두 담는 가장 작은 직사각형으로 잘라 확률 0~100(모르면 −1)으로 바꾼다.
 - **모름 칸 정하기 (`fill_holes_2d`, 기본 끔, 보는 용도로만)**, 두 가지다. **지름(m)**: 이어진 모름 칸의 덩어리 가운데, 둘레가 모두 빈 칸(50 미만)이고 그것을 담는 원이 준 지름보다 작은 것을 빈 칸(0)으로 낸다. 벽 쪽 칸에 모서리로라도 닿거나 지도 가장자리에 닿은 덩어리는 모름으로 남고, 벽의 끊긴 틈은 잇지 않는다. 내는 `map` 만 바뀐다: 맞추기 · 묶음(submap) · loop 는 이것을 보지 않는다. **저장한 지도에는 채운 칸이 들어간다**(map_saver 는 받은 `map` 을 적는다). 그 지도에서 위치를 잡을 때도 쓰인다.
-  - **`surface`**: *저장하는* 지도의 모름 칸을, 저장할 때 만드는 면으로 정한다(`fill_holes_3d` 와 `map_mesh_memory_mb` 가 켜져 있어야 한다). 구름을 바닥에 눌러 담는 규칙 그대로다: `points_min_height` ~ `points_max_height` 에 면이 있으면 벽, 바닥 높이의 면만 있으면 빈 칸, 면이 없으면 모름 그대로. 본 칸은 바꾸지 않는다. 실시간 `map` · 맞추기 · loop 에는 안 들어간다. 면이 다 된 뒤에 `map.pgm` 을 고쳐 쓰므로, 그 전에 불러온 지도는 다시 불러와야 한다.
+  - **`surface`**: *저장하는* 지도의 모름 칸을, 저장할 때 만드는 면으로 정한다(그 면과 `fill_holes_3d` 가 켜져 있어야 한다). 구름을 바닥에 눌러 담는 규칙 그대로다: `points_min_height` ~ `points_max_height` 에 면이 있으면 벽, 바닥 높이의 면만 있으면 빈 칸, 면이 없으면 모름 그대로. 본 칸은 바꾸지 않는다. 실시간 `map` · 맞추기 · loop 에는 안 들어간다. 면이 다 된 뒤에 `map.pgm` 을 고쳐 쓰므로, 그 전에 불러온 지도는 다시 불러와야 한다.
   - **켜기 전에**: 로봇이 이 지도로 길을 찾게 하지 않는다. 시뮬 교실(씨 둘, 참 자세)에서 `surface` 가 새로 빈 칸이라고 한 칸 가운데 정말 빈 것은 `fill_holes_3d: full` 에서 62–80 %, `0.3` 에서 78 % 였다. 카메라가 빈 칸으로 본 칸은 85 %, 지름 0.3 방식은 45–51 % 였다. 물건이라고 한 칸은 55–62 %(`full`) · 95 %(`0.3`) 가 물건이었다. 실물 손 녹화에서는 지름(30 cm 미만)으로 채운 칸의 66 % 위에 물체가 있었다.
 - 저장된 지도(`OccupancyGrid`)를 받으면 셀 값(0~100)을 확률(0.01~0.99 로 제한) → log-odds 로 바꿔 grid 를 만든다. **지도 origin 의 회전은 무시한다.**
 
@@ -166,7 +166,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 - 낼 때는 `map_surface_resolution` 칸으로 줄인다. `points_min_height` ~ `points_max_height` 높이의 점은 2D 격자가 벽 (확률 > 0.65) 인 칸 것만 낸다 (`surface.ply` 도 같다).
 - loop 를 닫으면 쌓은 점도 그것을 넣은 keyframe 이 옮겨진 만큼 옮긴다. 치운 물건은 지우지 않는다. `mode` 를 바꾸면 모두 버리고 빈 구름을 낸다.
 - **작은 구멍 채우기 (`fill_holes_3d`, 기본 끔)**: 숫자(지름 m)를 주면 내는 구름에서 평평한 면 안의 빈자리를 같은 간격의 점으로 메운다. 색은 둘레의 점에서 번진다. 바깥으로 트인 자리, 물체 사이 틈, 면이 아닌 어수선한 곳, 두 칸 이하의 틈은 그대로 둔다. `points_min_height` ~ `points_max_height` 에서는 내는 2D 지도가 벽인 칸에만 더하고 그 위로는 더하지 않으므로 2D costmap 에 새 장애물이 안 생긴다(3D costmap 은 그 벽 칸 안의 높이 층이 더 찰 수 있다). `surface.ply` 에는 이 점이 안 들어간다. `full` 은 점을 채우지 않는다: 점만 보고는 못 본 곳과 통로를 가를 수 없다. 아래의 면만 채운다. PC 에서 4만 8천 점 29 ms, 28만 7천 점 151 ms 가 걸리고 많아야 2 초에 한 번 돈다.
-- **면 (`map_mesh_memory_mb`, 기본 끔)**: `mapping` 중 keyframe 마다의 구름을 6 자유도 센서 자세와 함께 메모리에 갖고 있는다. 보는 방향마다 가장 가까운 점 하나로 솎는다(keyframe 하나에 약 90 KB). 지도를 저장할 때 `write_state` 가 loop 까지 고친 자세와 함께 `keyframe_clouds.bin` 으로 적고(93 초 걸은 녹화에서 40 MB) 답한다. 그 뒤 이 파일로 srf-point-cloud-reconstruction 이 CPU 에서 면을 만들어 `surface.ply` 에 더한다: 칸은 `map_surface_resolution`, 깊이는 4 m 까지, 구멍은 `fill_holes_3d` 대로 채운다. 채운 면에는 `property uchar filled` = 1 이 붙는다.
+- **면 (3D 지도를 켜면 저절로)**: `map_surface_topic` 을 주면 면도 만든다. 3D 지도를 다른 노드(srf-point-cloud-reconstruction)가 만드는 앱은 `map_mesh_memory_mb` 를 주어 면만 켠다. `mapping` 중 keyframe 마다의 구름을 6 자유도 센서 자세와 함께 메모리에 갖고 있는다. 보는 방향마다 가장 가까운 점 하나로 솎는다(keyframe 하나에 약 90 KB). `map_mesh_memory_mb` 를 넘으면 덜 움직인 장부터 버린다. 지도를 저장할 때 `write_state` 가 loop 까지 고친 자세와 함께 `keyframe_clouds.bin` 으로 적고(93 초 걸은 녹화에서 40 MB) 답한다. 그 뒤 이 파일로 srf-point-cloud-reconstruction 이 CPU 에서 면을 만들어 `surface.ply` 에 더한다: 칸은 `map_surface_resolution`, 깊이는 4 m 까지, 구멍은 `fill_holes_3d` 대로 채운다. 채운 면에는 `property uchar filled` = 1 이 붙는다.
   - CPU 코어의 절반만, 낮은 우선순위로 돈다(리눅스): 지도와 주행이 먼저다. 위의 93 초 녹화가 PC 코어 하나로 2 cm 칸 40 초, 3 cm 21 초, 5 cm 10 초(`full` 은 12 초) 걸렸다. Raspberry Pi 는 그 몇 배로 본다(재지 않았다). 거기서는 5 cm 를 쓴다.
   - 진행과 결과는 `diagnostics` 의 `<노드>: map_mesh` (`state` building · done · failed, `percent`, `map`). 파일은 다 된 뒤에만 바꿔 끼운다. 그 전에 App 이 꺼지면 점과 `keyframe_clouds.bin` 이 남고, 그 지도를 다시 불러올 때(`load_state`) 면을 처음부터 만든다.
   - 면의 꼭짓점은 지도의 점이 아니다: 점을 읽는 쪽(map_server 의 `map_surface_loaded`, 그것을 쓰는 costmap)은 건너뛴다. 다른 프로그램에는 표준 PLY 메시다.
@@ -216,7 +216,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `map_surface_resolution` | double | `0.02` | > 0 | `map_surface_topic` 으로 낼 때의 칸 (m, 실시간 화면 · costmap) |
 | `map_surface_save_resolution` | double | `0.005` | > 0 | 3D 점을 쌓는 칸 (m). `write_state` 때 `surface.ply` 도 이 밀도 |
 | `fill_holes_3d` | string | `"none"` | `none` · `full` · 0 보다 큰 지름(m)의 글 | 내는 3D 점과 저장할 때 만드는 면에서 이보다 작은 구멍을 채운다. `full` 은 면만 빈틈없이 닫고 점은 그대로 둔다. yaml 에서는 따옴표로: `"0.15"` |
-| `map_mesh_memory_mb` | double | `0.0` | ≥ 0 | 지도를 저장할 때 `surface.ply` 에 면까지 적는다(`keyframe_clouds.bin` 도). keyframe 의 구름을 메모리에 이만큼(MB)까지 갖고 있는다. `0` = 끔 |
+| `map_mesh_memory_mb` | double | `map_surface_topic` 이 있으면 `200.0`, 없으면 `0.0` | ≥ 0 | 지도를 저장할 때 `surface.ply` 의 면을 만들 재료(keyframe 의 구름, `keyframe_clouds.bin` 으로도 적는다)를 메모리에 갖고 있을 한도(MB). `0` = 갖고 있지 않고 면도 없다 |
 | `fill_holes_2d` | string | `"none"` | `none` · `surface` · 0 보다 큰 지름(m)의 글 | 보는 용도로만. 지름: 빈 칸으로만 둘러싸인 이보다 작은 모름을 내는 `map` (그래서 저장하는 지도도) 에서 빈 칸으로. `surface`: 저장하는 지도의 모름을 면의 높이로 정한다. `fill_holes_3d` 가 `none` 이면 거절한다. yaml 에서 숫자는 따옴표로: `"0.15"` |
 | `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
 | `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기. 바꾸면 타이머를 다시 만든다 |
@@ -276,7 +276,7 @@ srf-nav 의 planner · controller 와 같은 꼴: 자리마다 인터페이스 �
 
 | 이름 | 요청 → 응답 | 하는 일 |
 |------|-------------|---------|
-| `<node>/write_state` | `String` (파일 경로) → `Bool` | 쌓은 3D 점이 있으면 같은 폴더의 `surface.ply` 로 `map_surface_save_resolution` 밀도 그대로 쓴다. `map_mesh_memory_mb` 를 켰으면 `keyframe_clouds.bin` 도 쓰고 뒤에서 면을 만들기 시작한다(답은 면을 기다리지 않는다). 그리고 영상 랜드마크 (`visual_topic` 이 쌓은 기준 장과 그 map 자세) 를 그 파일로 쓴다. 어느 쓰기든 실패하면 `false`. map_catalog 가 지도를 저장할 때 `<지도 폴더>/slam_state.bin` 으로 부른다 (map_saver 가 먼저 쓴 `surface.ply` 를 덮는다) |
+| `<node>/write_state` | `String` (파일 경로) → `Bool` | 쌓은 3D 점이 있으면 같은 폴더의 `surface.ply` 로 `map_surface_save_resolution` 밀도 그대로 쓴다. `map_mesh_memory_mb` 가 `0` 이 아니면 `keyframe_clouds.bin` 도 쓰고 뒤에서 면을 만들기 시작한다(답은 면을 기다리지 않는다). 그리고 영상 랜드마크 (`visual_topic` 이 쌓은 기준 장과 그 map 자세) 를 그 파일로 쓴다. 어느 쓰기든 실패하면 `false`. map_catalog 가 지도를 저장할 때 `<지도 폴더>/slam_state.bin` 으로 부른다 (map_saver 가 먼저 쓴 `surface.ply` 를 덮는다) |
 | `<node>/load_state` | `String` (파일 경로) → `Bool` | 그 파일을 읽어 지도에 고정된 랜드마크로 둔다 — localization 중 그 곁을 지나면 (1 초에 한 번, 가까운 세 장) map 자세를 그 장에 맞춘다. 지도를 불러온 직후 벽이 안 보여도 자리가 잡힌다. 파일이 없으면 랜드마크 없이 간다 |
 | `<node>/list_plugins` | `String` (무시) → `String` (JSON) | 자리마다 지금 플러그인과 고를 수 있는 것: `{"sampler": {"current": "…", "available": [{"name": "…", "description": "…"}]}, "matcher": {…}, "loop": {…}}` |
 | `<node>/set_plugin` | `String` (`자리=이름`) → `String` (JSON) | 실행 중에 플러그인을 바꾼다 (지도 · keyframe 은 그대로): `{"ok": true}` 또는 `{"ok": false, "error": "…"}` |

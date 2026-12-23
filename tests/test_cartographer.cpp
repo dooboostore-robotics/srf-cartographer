@@ -1439,7 +1439,7 @@ SRF_TEST(fill_holes_3d_adds_no_obstacle_and_is_not_saved) {
   options.time_source = time;
   srf_engine::Context context(options);
   srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
-                                                                           {"map_surface_topic", std::string("map_surface")}, {"map_publish_period_sec", 0.1}});
+                                                                           {"map_surface_topic", std::string("map_surface")}, {"map_mesh_memory_mb", 0.0}, {"map_publish_period_sec", 0.1}});  // 점만 본다: 면은 안 만든다
   srf_engine::Node client(context, "cartographer_client");
   srf_tf::TransformBroadcaster broadcaster(client);
   srf_engine::msgs::OccupancyGrid map;
@@ -1555,13 +1555,15 @@ SRF_TEST(squash_into_map_decides_only_unknown_cells_by_the_height_of_the_faces) 
 SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메라 (높이 1.2 m · 15° 숙임) 로 벽을 보며 옆으로 걷는다 → 저장한 장마다의 점을 그 자세로 놓으면 벽 위
   namespace math = srf_engine::math;
   using srf_engine::msgs::Vector3;
-  const auto walk = [](double memory_mb, const std::string& fill, const std::filesystem::path& folder, std::vector<srf_engine::KeyframeCloud>& back) {
+  const auto walk = [](const std::map<std::string, srf_engine::ParamValue>& surface, bool faces, const std::string& fill, const std::filesystem::path& folder, std::vector<srf_engine::KeyframeCloud>& back) {
     auto time = std::make_shared<srf_engine::SimulatedTimeSource>(100.0);
     srf_engine::Context::Options options;
     options.time_source = time;
     srf_engine::Context context(options);
-    srf_cartographer::CartographerNode cartographer(context, "cartographer", {{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
-                                                                             {"points_max_height", 2.0}, {"points_max_range", 5.0}, {"map_mesh_memory_mb", memory_mb}, {"fill_holes_3d", fill}, {"fill_holes_2d", std::string(fill == "none" ? "none" : "surface")}});
+    std::map<std::string, srf_engine::ParamValue> parameters{{"scan_topic", std::string("")}, {"points_topic", std::string("points")}, {"mode", std::string("mapping")},
+                                                             {"points_max_height", 2.0}, {"points_max_range", 5.0}, {"fill_holes_3d", fill}, {"fill_holes_2d", std::string(fill == "none" ? "none" : "surface")}};
+    parameters.insert(surface.begin(), surface.end());
+    srf_cartographer::CartographerNode cartographer(context, "cartographer", parameters);
     srf_engine::Node client(context, "cartographer_client");
     srf_tf::TransformBroadcaster broadcaster(client);
     srf_engine::msgs::Transform mount;
@@ -1601,7 +1603,7 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
     write_map(folder, 60, 60, 0.0, -1.0, std::string(3600, static_cast<char>(205)));  // map_saver 가 먼저 적은 지도 (다 모름)
     CHECK(srf_engine::write_ply((folder / "surface.ply").string(), srf_engine::make_cloud({{9, 9, 9}, {8, 9, 9}, {9, 8, 9}}, {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}}, "map", 0.0), {{{0, 1, 2}}, 0}));  // 앞 지도의 면
     CHECK((client.call_service<srf_engine::msgs::String, srf_engine::msgs::Bool>("cartographer/write_state", srf_engine::msgs::String{(folder / "slam_state.bin").string()}).data));
-    for (int i = 0; i < 600 && memory_mb > 0.0; ++i) {  // 면은 뒤에서 만든다
+    for (int i = 0; i < 600 && faces; ++i) {  // 면은 뒤에서 만든다
       srf_engine::PlyMesh mesh;
       std::vector<std::array<float, 3>> p;
       std::vector<std::array<std::uint8_t, 3>> c;
@@ -1616,7 +1618,7 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
   };
   const auto folder = std::filesystem::temp_directory_path() / "srf_cartographer_clouds_test";
   std::vector<srf_engine::KeyframeCloud> all, few;
-  walk(50.0, "none", folder, all);
+  walk({{"map_mesh_memory_mb", 50.0}}, true, "none", folder, all);
   CHECK(all.size() >= 15U && all.size() <= 20U);
   double worst = 0.0, highest = 0.0, bytes = static_cast<double>(std::filesystem::file_size(folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME));
   for (const auto& shot : all) {
@@ -1657,7 +1659,7 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
   CHECK_EQ(0.0, open.filled);
   const auto column = [&folder](double x, double y) { return static_cast<unsigned char>(read_pixels(folder, 3600)[static_cast<std::size_t>((59 - static_cast<int>((y + 1.0) / 0.05)) * 60 + static_cast<int>(x / 0.05))]); };
   CHECK_EQ(205, static_cast<int>(column(2.03, 0.8)));  // fill_holes_2d 가 none: 모름 그대로
-  walk(50.0, "0.3", folder, few);
+  walk({{"map_mesh_memory_mb", 50.0}}, true, "0.3", folder, few);
   const auto patched = faces();
   CHECK(patched.filled > 0.015 && patched.filled < 0.06);  // 지름 0.2 m 의 원 = 0.031 m²
   CHECK_NEAR(open.seen, patched.seen, 0.05);
@@ -1679,10 +1681,16 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(4));
     CHECK(!std::filesystem::exists(folder / "surface.ply") && !std::filesystem::exists(folder / "surface.ply.tmp"));
   }
-  walk(0.4 * bytes * 1e-6, "none", folder, few);  // 상한: 덜 움직인 장부터 솎아 처음과 끝이 다 남는다
+  walk({{"map_mesh_memory_mb", 0.4 * bytes * 1e-6}}, true, "none", folder, few);  // 상한: 덜 움직인 장부터 솎아 처음과 끝이 다 남는다
   CHECK(few.size() >= 3U && few.size() < all.size() * 2 / 3);
   if (!few.empty()) CHECK(few.back().map_from_sensor.translation.y - few.front().map_from_sensor.translation.y > 0.8);
-  walk(0.0, "none", folder, few);  // 끔: 아무것도 안 쓰고, 덮어쓴 앞 지도의 재료도 남기지 않는다
-  CHECK(!std::filesystem::exists(folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME));
+  walk({{"map_surface_topic", std::string("map_surface")}}, true, "none", folder, few);  // 3D 지도를 켜면 저절로: 점과 면이 함께
+  CHECK(few.size() >= 15U);
+  CHECK(faces().seen > 2.4 && faces().points > 1000U);
+  // 3D 가 꺼져 있거나 0 이면: 갖고 있은 구름이 없어 (있으면 적는다) 재료를 안 쓰고 면도 없다. 덮어쓴 앞 지도의 재료도 남기지 않는다
+  walk({}, false, "none", folder, few);
+  CHECK(few.empty() && !std::filesystem::exists(folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME));
+  walk({{"map_surface_topic", std::string("map_surface")}, {"map_mesh_memory_mb", 0.0}}, false, "none", folder, few);
+  CHECK(!std::filesystem::exists(folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME) && !srf_engine::ply_has_faces((folder / "surface.ply").string()));
   std::filesystem::remove_all(folder);
 }
