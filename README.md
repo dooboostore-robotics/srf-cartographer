@@ -220,6 +220,7 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 | `fill_holes_3d` | string | `"none"` | `none`, `full` or a diameter > 0 (m) as text | Fill holes smaller than this in the published 3D points and in the faces written on save; `full` closes the faces completely and leaves the points alone. In yaml quote the number: `"0.15"` |
 | `map_mesh_memory_mb` | double | `200.0` with `map_surface_topic`, `0.0` without | ≥ 0 | Memory limit (MB) for the keyframe clouds from which the faces of `surface.ply` are built when the map is saved (also written as `keyframe_clouds.bin`). `0` = nothing kept, no faces |
 | `fill_holes_2d` | string | `"none"` | `none`, `surface` or a diameter > 0 (m) as text | For viewing only. A diameter: unknown holes smaller than this, surrounded only by free cells, become free in the published `map` (and so in the saved map). `surface`: the unknown cells of the saved map are decided by the height of the faces; refused while `fill_holes_3d` is `none`. In yaml quote a number: `"0.15"` |
+| `fill_holes_3d_initial`, `fill_holes_2d_initial` | string | | read-only | The two values the node started with (viewers show them as the config file's value). The `fill_holes_3d` used for the faces is kept in the header of `surface.ply` as `comment srf_fill_holes <value>` |
 | `resolution` | double | `0.05` | > 0 | Cell size of a new map (m); a change applies from the next new map (mapping mode, reset, map load) |
 | `map_publish_period_sec` | double | `1.0` | > 0 | Map publish period. Changing it rebuilds the timer |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish period. Changing it rebuilds the timer |
@@ -287,6 +288,7 @@ Same shape as srf-nav's planners and controllers: one interface per slot (`inclu
 
 - When the matched points lie on one flat wall, the correction along that wall is dropped (`observable_correction`): a narrow view cannot tell that position, and taking it lets small slides pile up match after match. End error of a SLAM loop went from 7–14 cm to about 2 cm.
 - A camera that sees only the floor has no points to match against the map (walls). After about 5 s of that the node warns. Raising the camera to look ahead cuts the frames with no wall from hundreds to three or four.
+- A wall cell drawn from a cloud is erased only when the floor of that cell is seen (something was moved away). It is kept when the same cloud also has a wall point in that cell or a neighbouring one: the floor at the foot of a thin, low wall falls into the wall's own cell. On a real 38 cm high, 3 mm thick wall this was behind 78–86 % of the wall cells that vanished. An object that stood within one cell of a wall may stay after it is moved.
 
 ## Example
 

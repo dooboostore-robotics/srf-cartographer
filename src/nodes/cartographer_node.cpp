@@ -106,6 +106,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
         surface_dirty_ = true;
       });
   surface_filled_ = fill_holes_3d_.value() != "none";
+  declare_parameter<std::string>("fill_holes_3d_initial", fill_holes_3d_.value(), msgs::rcl_interfaces::ParameterDescriptor{.read_only = true});  // 켤 때의 값 (설정 파일): 화면이 본래 값을 보인다
   //   2D 의 숫자는 보는 용도로만: 실물에서 채운 칸의 약 2/3 위에 물체가 있었다 (README). surface 는 저장하는 지도의 모름을 채운 3D 면의 높이로 정한다
   fill_holes_2d_ = declare_parameter<std::string>(
       "fill_holes_2d", "none",
@@ -121,6 +122,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
         if (grid_ && !grid_->empty()) dirty_ = true;
       });
   squash_surface_ = fill_holes_2d_.value() == "surface";
+  declare_parameter<std::string>("fill_holes_2d_initial", fill_holes_2d_.value(), msgs::rcl_interfaces::ParameterDescriptor{.read_only = true});
   // 3D 지도를 쌓으면 면도 저절로. 3D 지도를 다른 노드가 만드는 앱 (재구성 노드) 은 값을 주어 켠다
   map_mesh_memory_mb_ = declare_parameter<double>("map_mesh_memory_mb", map_surface_topic_.value().empty() ? 0.0 : 200.0, nonnegative);
   points_floor_slope_ = declare_parameter<double>("points_floor_slope", 0.0, [](const double& v) { return v >= 0.0 && v < 1.0; });
@@ -1179,7 +1181,7 @@ bool CartographerNode::save_clouds(const std::filesystem::path& folder) {
 }
 
 void CartographerNode::start_mesh(const std::filesystem::path& folder) {
-  MapMeshJob::Options options{folder, map_surface_resolution_.value(), fill_diameter(fill_holes_3d_.value()), std::nullopt, map_frame_.value()};
+  MapMeshJob::Options options{folder, map_surface_resolution_.value(), fill_diameter(fill_holes_3d_.value()), std::nullopt, map_frame_.value(), fill_holes_3d_.value()};
   if (squash_surface_) options.squash = std::pair(points_min_height_.value(), points_max_height_.value());
   logger().info("Cartographer: 지도 %s 의 면을 뒤에서 만든다 (칸 %.3f m)", folder.filename().c_str(), options.voxel);
   mesh_job_ = std::make_unique<MapMeshJob>(std::move(options));
@@ -1374,13 +1376,16 @@ void CartographerNode::insert_keyframe(ProbabilityGrid& grid, const Keyframe& fr
   const auto sensor_of = [&](const std::vector<std::uint8_t>& of, std::size_t i) -> std::optional<std::pair<double, double>> {
     return i < of.size() && of[i] < sensors.size() ? sensors[of[i]] : std::nullopt;
   };
-  ScanPoints cloud;
+  ScanPoints cloud, behind;  // behind: front_only 라 안 찍는 뒤쪽 벽 점 — 그 밑의 바닥이 벽을 지우지 않게만 쓴다
   std::vector<std::optional<std::pair<double, double>>> cloud_sensors, floor_sensors;
-  for (std::size_t i = 0; i < frame.cloud.size(); ++i)
-    if ((!layer || frame.cloud_layer[i] == *layer) && (!front_only || frame.cloud_front.empty() || frame.cloud_front[i])) cloud.push_back(frame.cloud[i]), cloud_sensors.push_back(sensor_of(frame.cloud_origin, i));
+  for (std::size_t i = 0; i < frame.cloud.size(); ++i) {
+    if (layer && frame.cloud_layer[i] != *layer) continue;
+    if (front_only && !frame.cloud_front.empty() && !frame.cloud_front[i]) behind.push_back(frame.cloud[i]);
+    else cloud.push_back(frame.cloud[i]), cloud_sensors.push_back(sensor_of(frame.cloud_origin, i));
+  }
   if (bottom)
     for (std::size_t i = 0; i < frame.floor.size(); ++i) floor_sensors.push_back(sensor_of(frame.floor_origin, i));
-  grid.insert_points(in_map(cloud), cloud_sensors, bottom ? in_map(frame.floor) : std::vector<std::pair<double, double>>{}, floor_sensors);
+  grid.insert_points(in_map(cloud), cloud_sensors, bottom ? in_map(frame.floor) : std::vector<std::pair<double, double>>{}, floor_sensors, in_map(behind));
   if (bottom) grid.insert({pose[0], pose[1]}, in_map(frame.scan));
   if (body_radius > 0.0) {  // 로봇이 서 있는 자리는 비었다 (카메라는 발밑을 못 본다 — 지나온 길이 모름으로 남는다)
     std::vector<std::pair<double, double>> body;

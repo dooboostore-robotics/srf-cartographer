@@ -55,7 +55,8 @@ void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>
 }
 
 void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>& hits, const std::vector<std::optional<std::pair<double, double>>>& hit_sensors,
-                                    const std::vector<std::pair<double, double>>& floor, const std::vector<std::optional<std::pair<double, double>>>& floor_sensors) {
+                                    const std::vector<std::pair<double, double>>& floor, const std::vector<std::optional<std::pair<double, double>>>& floor_sensors,
+                                    const std::vector<std::pair<double, double>>& seen) {
   std::unordered_set<std::uint64_t> ends;
   std::unordered_set<std::uint64_t> misses;
   std::unordered_set<std::uint64_t> bare;  // 바닥이 보인 칸
@@ -74,13 +75,21 @@ void ProbabilityGrid::insert_points(const std::vector<std::pair<double, double>>
     add_line(start.first, start.second, end.first, end.second, misses);
     bare.insert(key(end.first, end.second));
   }
+  std::unordered_set<std::uint64_t> walls = ends;  // 이번에 벽 점이 보인 칸
+  for (const auto& p : seen) {
+    const auto [i, j] = cell(p.first, p.second);
+    walls.insert(key(i, j));
+  }
   for (const std::uint64_t key_value : misses) {  // 광선이 지나간 칸: 넣은 칸 (held_) 은 안 깎는다 — 광선이 낮은 물체 위로 지나갔을 수 있다
     if (ends.find(key_value) == ends.end() && bare.find(key_value) == bare.end() && held_.find(key_value) == held_.end()) add_key(key_value, kMiss);
   }
   for (const std::uint64_t key_value : bare) {  // 바닥이 보인 바로 그 칸: 넣은 칸도 깎는다 (잘못 찍힌 점 — 깊이 노이즈 · 뜬 바닥 — 이 다시 보면 지워진다), 빈 곳 쪽이 되면 보호도 푼다
     if (ends.find(key_value) != ends.end()) continue;
+    if (held_.count(key_value) != 0 && beside(key_value, [&](std::uint64_t k) { return walls.count(k) != 0; })) continue;
     add_key(key_value, kMiss);
-    if (cells_[key_value].log_odds < 0.0) held_.erase(key_value);
+    Entry& entry = cells_[key_value];
+    entry.bare += kMiss;
+    if (entry.log_odds < 0.0) held_.erase(key_value);
   }
   for (const std::uint64_t key_value : ends) {
     add_key(key_value, kHit);
@@ -96,7 +105,11 @@ void ProbabilityGrid::overlay(const ProbabilityGrid& layer, const std::array<dou
     const double lx = (i + 0.5) * r, ly = (j + 0.5) * r;
     return cell(pose[0] + c * lx - s * ly, pose[1] + s * lx + c * ly);
   };
-  std::unordered_map<std::uint64_t, std::pair<double, bool>> added;  // 이 격자의 칸 → (더할 log-odds, 넣은 칸)
+  struct Added {
+    double log_odds = 0.0, bare = 0.0;
+    bool held = false;
+  };
+  std::unordered_map<std::uint64_t, Added> added;  // 이 격자의 칸 → 더할 것
   // 빈 칸 · 모르는 쪽: 결과 칸마다 거꾸로 옮겨 읽는다 (돌려도 빈 곳에 구멍이 안 난다)
   int i0 = 1 << 30, j0 = 1 << 30, i1 = -(1 << 30), j1 = -(1 << 30);
   for (const auto& [key_value, entry] : layer.cells_) {
@@ -109,19 +122,34 @@ void ProbabilityGrid::overlay(const ProbabilityGrid& layer, const std::array<dou
       const double dx = (i + 0.5) * resolution_ - pose[0], dy = (j + 0.5) * resolution_ - pose[1];
       const auto [li, lj] = layer.cell(c * dx + s * dy, -s * dx + c * dy);
       const auto found = layer.cells_.find(key(li, lj));
-      if (found != layer.cells_.end() && found->second.log_odds <= 0.0) added[key(i, j)] = {found->second.log_odds, false};
+      if (found != layer.cells_.end() && found->second.log_odds <= 0.0) added[key(i, j)] = {found->second.log_odds, found->second.bare, layer.held_.count(found->first) != 0};
     }
   // 벽 쪽 칸: 칸마다 앞으로 옮겨 찍는다 (한 칸 두께 벽도 끊기지 않는다) — 같은 칸의 빈 값보다 앞선다
   for (const auto& [key_value, entry] : layer.cells_) {
     if (entry.log_odds <= 0.0) continue;
     const auto [i, j] = moved(key_value);
     auto& slot = added[key(i, j)];
-    if (slot.first <= 0.0 || entry.log_odds > slot.first) slot.first = entry.log_odds;
-    slot.second = slot.second || layer.held_.count(key_value) != 0;
+    if (slot.log_odds <= 0.0 || entry.log_odds > slot.log_odds) slot.log_odds = entry.log_odds;
+    slot.held = slot.held || layer.held_.count(key_value) != 0;
   }
   for (const auto& [key_value, value] : added) {
-    add_key(key_value, value.first);
-    if (value.second) held_.insert(key_value);
+    Entry& entry = cells_[key_value];
+    if (value.held) {
+      add_key(key_value, value.log_odds - entry.passed);
+      entry.passed = 0.0;
+      held_.insert(key_value);
+    } else if (value.log_odds < 0.0 && held_.count(key_value) != 0) {
+      const auto wall = [&](std::uint64_t k) {
+        const auto found = added.find(k);
+        return found != added.end() && found->second.held && found->second.log_odds > 0.0;
+      };
+      if (beside(key_value, wall)) continue;
+      add_key(key_value, value.bare);
+      if (entry.log_odds < 0.0) held_.erase(key_value);
+    } else {
+      const double changed = add_key(key_value, value.log_odds);
+      if (value.log_odds < 0.0 && value.bare == 0.0) entry.passed += changed;
+    }
   }
 }
 
@@ -208,6 +236,14 @@ std::pair<int, int> ProbabilityGrid::decode(std::uint64_t value) {
   return {static_cast<std::int32_t>(value >> 32), static_cast<std::int32_t>(value & 0xffffffffu)};
 }
 
+bool ProbabilityGrid::beside(std::uint64_t key_value, const std::function<bool(std::uint64_t)>& wall) {
+  const auto [x, y] = decode(key_value);
+  for (int i = x - 1; i <= x + 1; ++i)
+    for (int j = y - 1; j <= y + 1; ++j)
+      if (wall(key(i, j))) return true;
+  return false;
+}
+
 double ProbabilityGrid::probability_cell(int x, int y) const {
   const auto found = cells_.find(key(x, y));
   return found == cells_.end() ? 0.5 : found->second.probability;
@@ -215,16 +251,18 @@ double ProbabilityGrid::probability_cell(int x, int y) const {
 
 double ProbabilityGrid::probability_of_log_odds(double log_odds) { return 1.0 - 1.0 / (1.0 + std::exp(log_odds)); }
 
-void ProbabilityGrid::add(int x, int y, double amount) {
+double ProbabilityGrid::add(int x, int y, double amount) {
   auto [found, inserted] = cells_.try_emplace(key(x, y));
   (void)inserted;
-  found->second.log_odds = std::min(kLimitHigh, std::max(kLimitLow, found->second.log_odds + amount));
+  const double before = found->second.log_odds;
+  found->second.log_odds = std::min(kLimitHigh, std::max(kLimitLow, before + amount));
   found->second.probability = probability_of_log_odds(found->second.log_odds);
+  return found->second.log_odds - before;
 }
 
-void ProbabilityGrid::add_key(std::uint64_t key_value, double amount) {
+double ProbabilityGrid::add_key(std::uint64_t key_value, double amount) {
   const auto [x, y] = decode(key_value);
-  add(x, y, amount);
+  return add(x, y, amount);
 }
 
 void ProbabilityGrid::add_line(int x, int y, int x1, int y1, std::unordered_set<std::uint64_t>& out) {

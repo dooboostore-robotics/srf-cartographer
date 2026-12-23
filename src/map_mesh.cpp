@@ -201,6 +201,7 @@ MapMeshJob::MapMeshJob(Options options) : folder_(options.folder), shared_(std::
         std::vector<std::array<std::uint8_t, 3>> colors;
         if (!srf_engine::read_ply(ply, points, colors)) points.clear(), colors.clear();  // 3D 점을 안 쌓는 설정: 면만
         auto faces = mesh->faces;
+        faces.fill = o.fill_holes;
         for (auto& triangle : faces.triangles)
           for (auto& at : triangle) at += static_cast<std::uint32_t>(points.size());
         points.insert(points.end(), mesh->vertices.begin(), mesh->vertices.end()), colors.insert(colors.end(), mesh->colors.begin(), mesh->colors.end());

@@ -95,6 +95,56 @@ SRF_TEST(probability_grid_overlay_places_a_turned_layer_without_holes) {
   CHECK(map.probability_at(2.0 + 0.4, 1.0 + 0.2) < 0.4);  // 센서와 벽 사이는 빈 칸으로 옮겨졌다
 }
 
+SRF_TEST(probability_grid_overlay_keeps_walls_that_other_layers_only_looked_past) {
+  using srf_cartographer::ProbabilityGrid;
+  const std::pair<double, double> eye{0.025, 0.025}, wall{1.025, 0.025}, far{2.025, 0.025};
+  ProbabilityGrid seen(0.05), past(0.05), gone(0.05);
+  for (int n = 0; n < 6; ++n) seen.insert_points({wall}, eye);
+  for (int n = 0; n < 20; ++n) past.insert_points({far}, eye);        // 광선이 그 칸 위로 지나갔을 뿐이다
+  for (int n = 0; n < 12; ++n) gone.insert_points({}, eye, {wall});   // 그 칸의 바닥이 보였다: 치운 물건이다
+  const auto merged = [&](const std::vector<const ProbabilityGrid*>& layers) {
+    ProbabilityGrid map(0.05);
+    for (const auto* layer : layers) map.overlay(*layer, {0.0, 0.0, 0.0});
+    return map.probability_at(wall.first, wall.second);
+  };
+  const double alone = merged({&seen});
+  CHECK(alone > 0.9);
+  CHECK_NEAR(alone, merged({&seen, &past, &past, &past}), 1e-9);
+  CHECK_NEAR(alone, merged({&past, &past, &past, &seen}), 1e-9);  // 차례와 상관없다
+  CHECK_NEAR(alone, merged({&past, &seen, &past}), 1e-9);
+  CHECK(merged({&past}) < 0.3);
+  CHECK(merged({&seen, &gone}) < 0.5);
+  CHECK(merged({&seen, &past, &gone}) < 0.5);
+  CHECK(merged({&seen, &gone, &seen}) > 0.5);  // 다시 놓았다
+}
+
+SRF_TEST(probability_grid_floor_does_not_erase_a_wall_seen_in_the_same_cloud) {
+  using srf_cartographer::ProbabilityGrid;
+  using Points = std::vector<std::pair<double, double>>;
+  const std::pair<double, double> eye{0.025, 0.025}, wall{1.025, 0.025}, beside{1.075, 0.025}, apart{1.125, 0.025};
+  const std::vector<std::optional<std::pair<double, double>>> from{eye};
+  const auto after = [&](const Points& hits, const Points& seen, const std::pair<double, double>& floor) {  // 벽을 찍은 뒤, 바닥과 함께 hits · seen 이 보이는 장을 12 번
+    ProbabilityGrid grid(0.05);
+    for (int n = 0; n < 6; ++n) grid.insert_points({wall}, eye);
+    for (int n = 0; n < 12; ++n) grid.insert_points(hits, std::vector<std::optional<std::pair<double, double>>>(hits.size(), eye), {floor}, from, seen);
+    return grid;
+  };
+  CHECK(after({}, {wall}, wall).probability_at(wall.first, wall.second) > 0.9);      // 앞 물체에 가려 안 찍는 벽 점: 그 칸의 바닥이 벽을 못 지운다
+  CHECK(after({}, {beside}, wall).probability_at(wall.first, wall.second) > 0.9);    // 옆 칸의 벽도
+  CHECK(after({beside}, {}, wall).probability_at(wall.first, wall.second) > 0.9);    // 찍은 점이어도 같다
+  CHECK(after({apart}, {apart}, wall).probability_at(wall.first, wall.second) < 0.35);  // 두 칸 떨어진 벽은 못 지킨다: 벽 가까이 있던 물건도 치우면 지워진다
+  CHECK(after({}, {apart}, wall).probability_at(apart.first, apart.second) <= 0.5);  // seen 은 찍히지 않는다
+  // 겹치기도 같은 규칙: 다른 묶음이 옆 칸에서 그 벽을 봤으면 그 묶음의 바닥이 안 지운다
+  ProbabilityGrid first(0.05), shifted(0.05), gone(0.05);
+  for (int n = 0; n < 6; ++n) first.insert_points({wall}, eye);
+  for (int n = 0; n < 12; ++n) shifted.insert_points({beside}, from, {wall}, from), gone.insert_points({apart}, from, {wall}, from);
+  for (const auto& [layer, kept] : {std::pair(&shifted, true), std::pair(&gone, false)}) {
+    ProbabilityGrid map(0.05);
+    map.overlay(first, {0.0, 0.0, 0.0}), map.overlay(*layer, {0.0, 0.0, 0.0});
+    CHECK_EQ(kept, map.probability_at(wall.first, wall.second) > 0.5);
+  }
+}
+
 SRF_TEST(pose_graph_closes_a_drifted_square_loop) {
   // 2 m 사각형을 40 걸음으로 돈다. 걸음마다 방향이 1° 씩 더 돈다고 잰 (odom 이 밀린) 이음 + 끝 → 처음 (같은 자리) loop 하나
   std::vector<srf_cartographer::Pose2> truth;
@@ -1661,6 +1711,7 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
   CHECK_EQ(205, static_cast<int>(column(2.03, 0.8)));  // fill_holes_2d 가 none: 모름 그대로
   walk({{"map_mesh_memory_mb", 50.0}}, true, "0.3", folder, few);
   const auto patched = faces();
+  CHECK((srf_engine::read_ply_faces((folder / "surface.ply").string()).fill == "0.3"));  // 무엇으로 채웠는지 지도에 남는다
   CHECK(patched.filled > 0.015 && patched.filled < 0.06);  // 지름 0.2 m 의 원 = 0.031 m²
   CHECK_NEAR(open.seen, patched.seen, 0.05);
   CHECK_EQ(std::size_t{0}, patched.points);

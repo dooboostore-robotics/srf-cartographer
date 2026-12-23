@@ -218,6 +218,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `fill_holes_3d` | string | `"none"` | `none` · `full` · 0 보다 큰 지름(m)의 글 | 내는 3D 점과 저장할 때 만드는 면에서 이보다 작은 구멍을 채운다. `full` 은 면만 빈틈없이 닫고 점은 그대로 둔다. yaml 에서는 따옴표로: `"0.15"` |
 | `map_mesh_memory_mb` | double | `map_surface_topic` 이 있으면 `200.0`, 없으면 `0.0` | ≥ 0 | 지도를 저장할 때 `surface.ply` 의 면을 만들 재료(keyframe 의 구름, `keyframe_clouds.bin` 으로도 적는다)를 메모리에 갖고 있을 한도(MB). `0` = 갖고 있지 않고 면도 없다 |
 | `fill_holes_2d` | string | `"none"` | `none` · `surface` · 0 보다 큰 지름(m)의 글 | 보는 용도로만. 지름: 빈 칸으로만 둘러싸인 이보다 작은 모름을 내는 `map` (그래서 저장하는 지도도) 에서 빈 칸으로. `surface`: 저장하는 지도의 모름을 면의 높이로 정한다. `fill_holes_3d` 가 `none` 이면 거절한다. yaml 에서 숫자는 따옴표로: `"0.15"` |
+| `fill_holes_3d_initial` · `fill_holes_2d_initial` | string | | 읽기 전용 | 노드가 켜질 때의 두 값 (화면이 "설정 파일 값" 으로 보인다). 면을 만들 때 쓴 `fill_holes_3d` 는 `surface.ply` 머리에 `comment srf_fill_holes <값>` 으로 남는다 |
 | `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
 | `map_publish_period_sec` | double | `1.0` | > 0 | 지도 publish 주기. 바꾸면 타이머를 다시 만든다 |
 | `tf_publish_period_sec` | double | `0.05` | > 0 | TF publish 주기. 바꾸면 타이머를 다시 만든다 |
@@ -285,6 +286,7 @@ srf-nav 의 planner · controller 와 같은 꼴: 자리마다 인터페이스 �
 
 - 매칭 점이 평평한 벽 한 면뿐이면 그 벽을 따라가는 쪽 보정은 버린다 (`observable_correction`): 좁은 시야에서는 그쪽 자리가 점으로 정해지지 않아, 그대로 받으면 매칭마다 밀린 것이 쌓인다. SLAM 한 바퀴 끝 오차 7 ~ 14 cm → 약 2 cm.
 - 카메라가 바닥만 보면 지도 (벽) 에 맞출 점이 없다. 5 초쯤 이어지면 경고를 낸다. 카메라를 정면으로 들면 벽이 안 보이는 장이 수백 장 → 서너 장으로 준다.
+- 구름이 찍은 벽 칸은 그 칸의 바닥이 보일 때만 지워진다 (치운 물건). 같은 구름에서 그 칸이나 옆 칸에 벽 점도 보였으면 안 지운다: 얇고 낮은 벽 밑의 바닥은 벽과 같은 칸에 들어온다. 실물 (높이 38 cm · 두께 3 mm 벽) 에서 없어지던 벽 칸의 78–86 % 가 이것이었다. 벽에 한 칸 안으로 붙어 있던 물건은 치워도 남을 수 있다.
 
 ## 예제
 

@@ -45,6 +45,7 @@ class MapMeshJob {
     double voxel = 0.02, fill = 0.0;
     std::optional<std::pair<double, double>> squash;
     std::string frame = "map";
+    std::string fill_holes = {};  // fill 이 된 설정의 글: surface.ply 에 적는다
   };
   explicit MapMeshJob(Options options);
   // 그만둔다. 한 장 쌓는 틈마다 멈추지만 면을 뽑는 마지막 단계는 도중에 못 멈춘다: 2 초까지만 기다리고, 넘으면 놓아 둔다 (자기 것만 쓰고, 끝나도 아무것도 안 적는다)
