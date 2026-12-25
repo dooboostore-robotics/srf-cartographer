@@ -5,9 +5,12 @@
 #include <cstdio>
 #include <cstdint>
 #include <algorithm>
+#include <any>
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <numbers>
@@ -17,8 +20,10 @@
 
 #include "srf_cartographer/hole_filling.hpp"
 #include "srf_cartographer/keyframe.hpp"
+#include "srf_cartographer/map_merge.hpp"
 #include "srf_cartographer/map_mesh.hpp"
 #include "srf_cartographer/nodes/cartographer_node.hpp"
+#include "srf_cartographer/nodes/map_merge_node.hpp"
 #include "srf_cartographer/place_recognition.hpp"
 #include "srf_cartographer/plugins/loop_closers.hpp"
 #include "srf_cartographer/plugins/matchers.hpp"
@@ -35,6 +40,9 @@
 #include "srf_engine/math.hpp"
 #include "srf_engine/node.hpp"
 #include "srf_engine/time/time.hpp"
+#include "srf_engine/util/json.hpp"
+#include "srf_map/map_io.hpp"
+#include "srf_map/nodes/map_marker_node.hpp"
 
 #include "test_framework.hpp"
 
@@ -1894,4 +1902,183 @@ SRF_TEST(saved_map_gets_faces_from_the_keyframe_clouds) {  // 손에 든 카메�
   walk({{"map_surface_topic", std::string("map_surface")}, {"map_mesh_memory_mb", 0.0}}, false, "none", folder, few);
   CHECK(!std::filesystem::exists(folder / srf_engine::KEYFRAME_CLOUDS_FILE_NAME) && !srf_engine::ply_has_faces((folder / "surface.ply").string()));
   std::filesystem::remove_all(folder);
+}
+
+namespace merge_test {
+// ㄱ 자로 꺾인 방과 가구: 돌려서 같아지는 모양이 아니다
+std::vector<place_test::Segment> bent_room() {
+  std::vector<place_test::Segment> world{{0, 0, 14, 0}, {14, 0, 14, 10}, {14, 10, 9, 10}, {9, 10, 9, 4}, {9, 4, 0, 4}, {0, 4, 0, 0}};
+  for (const auto& [x, y, w, h] : std::vector<std::array<double, 4>>{{3.0, 0.4, 1.2, 0.6}, {6.5, 3.7, 0.8, 0.5}, {13.6, 2.0, 0.6, 1.2}, {9.4, 7.0, 0.6, 1.4}, {13.5, 8.0, 0.8, 0.6}}) place_test::add_box(world, x, y, w, h);
+  return world;
+}
+// 길을 따라 걸으며 만든 2D 지도: 좌표는 걷기 시작한 자세 (start) 가 원점이다
+srf_engine::msgs::OccupancyGrid walked_map(const std::vector<place_test::Segment>& world, const std::vector<std::array<double, 2>>& path, double drift, Pose2* start) {
+  const auto run = place_test::walk(world, path, drift);
+  *start = run.truth[0];
+  ProbabilityGrid grid(0.05);
+  const auto back = srf_cartographer::inverse(run.truth[0]);
+  for (std::size_t i = 0; i < run.frames.size(); ++i) {
+    const auto at = srf_cartographer::compose(back, run.poses[i]);
+    ScanPoints hits;
+    for (const auto& [x, y] : run.frames[i]->cloud) {
+      const auto p = srf_cartographer::compose(at, Pose2{x, y, 0.0});
+      hits.emplace_back(p[0], p[1]);
+    }
+    grid.insert({at[0], at[1]}, hits);
+  }
+  srf_engine::msgs::Header header;
+  header.frame_id = "map";
+  auto map = grid.to_message(header);
+  for (auto& value : map.data) value = value < 0 ? -1 : value >= 65 ? 100 : value < 20 ? 0 : -1;  // 저장한 지도처럼 셋으로
+  return map;
+}
+std::string bytes(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), {}};
+}
+}  // namespace merge_test
+
+// 따로 걸은 두 지도 (시작 자리 · 방향이 다르다) 를 겹치는 벽으로 맞춘다. 모양으로 가를 수 없는 것 (네모난 방 — 180° 돌려도 같다) · 다른 곳은 맞추지 않는다
+SRF_TEST(maps_are_aligned_only_when_the_walls_decide) {
+  const double drift = 0.005 * std::numbers::pi / 180.0;
+  Pose2 at_a, at_b, at_c;
+  const auto a = merge_test::walked_map(merge_test::bent_room(), {{1.0, 1.5}, {11.5, 1.5}, {11.5, 5.0}}, drift, &at_a);
+  const auto b = merge_test::walked_map(merge_test::bent_room(), {{12.0, 8.5}, {12.0, 2.5}, {5.0, 2.5}}, -drift, &at_b);
+  const auto found = srf_cartographer::align_maps(a, b);
+  const auto truth = srf_cartographer::compose(srf_cartographer::inverse(at_a), at_b);
+  const Pose2 start_a = at_a, start_b = at_b;
+  std::printf("  겹침 %.1f m² · 맞는 벽 %.1f m · 일치 %.2f · 벽 어긋남 %.1f cm · 둘째 %.2f · 오차 %.3f m %.2f° %s\n", found.overlap_m2, found.matched_m, found.agreement, 100.0 * found.wall_offset_m, found.runner_up,
+              std::hypot(found.target_from_source[0] - truth[0], found.target_from_source[1] - truth[1]), place_test::yaw_gap(found.target_from_source[2], truth[2]) * 180.0 / std::numbers::pi, found.reason.c_str());
+  CHECK(found.ok);
+  CHECK(std::hypot(found.target_from_source[0] - truth[0], found.target_from_source[1] - truth[1]) < 0.15);
+  CHECK(place_test::yaw_gap(found.target_from_source[2], truth[2]) < 1.5 * std::numbers::pi / 180.0);
+
+  std::vector<place_test::Segment> plain;
+  place_test::add_box(plain, 4.0, 3.0, 8.0, 6.0);
+  const auto room = merge_test::walked_map(plain, {{2.0, 1.5}, {6.0, 1.5}, {6.0, 4.5}, {2.0, 4.5}, {2.0, 1.5}}, 0.0, &at_a);
+  const auto again = merge_test::walked_map(plain, {{6.0, 4.0}, {2.0, 4.0}, {2.0, 2.0}, {6.0, 2.0}, {6.0, 4.0}}, 0.0, &at_b);
+  const auto unsure = srf_cartographer::align_maps(room, again);
+  std::printf("  네모난 방: 둘째 %.2f — %s\n", unsure.runner_up, unsure.reason.c_str());
+  CHECK(!unsure.ok);
+
+  const auto corridor = merge_test::walked_map(place_test::corridor(), {{0.5, 0.0}, {20.0, 0.0}}, 0.0, &at_c);
+  const auto other = srf_cartographer::align_maps(a, corridor);
+  std::printf("  다른 곳: 겹침 %.1f m² · 일치 %.2f · 둘째 %.2f — %s\n", other.overlap_m2, other.agreement, other.runner_up, other.reason.c_str());
+  CHECK(!other.ok);
+  CHECK_EQ(std::string("the maps overlap too little: at least 10 m² must be shared"), other.reason);
+
+  // 벽이 똑같이 맞아도 겹친 곳이 좁으면 안 받는다: 다른 곳끼리도 귀퉁이 하나는 맞는다
+  const auto between = [](auto map, double low, double high) {
+    for (std::size_t i = 0; i < map.data.size(); ++i)
+      if (const double x = map.info.origin.position.x + (static_cast<double>(i % map.info.width) + 0.5) * map.info.resolution; x < low || x > high) map.data[i] = -1;
+    return map;
+  };
+  const auto strip = srf_cartographer::align_maps(a, between(a, 12.1, 13.0));  // 0.9 m × 10 m: 어디에 놓아도 10 m² 가 안 된다
+  std::printf("  좁은 조각: 겹침 %.1f m² (%.2f · %.2f) — %s\n", strip.overlap_m2, strip.target_share, strip.source_share, strip.reason.c_str());
+  CHECK(!strip.ok);
+  CHECK_EQ(std::string("the maps overlap too little: at least 10 m² must be shared"), strip.reason);
+
+  // 통째로 막힌 덩어리 (바닥이 벽으로 찍힌 지도) 는 어디에 놓아도 속이 맞는다: 겉면만 세어 덩어리가 자리를 정하지 못한다
+  const auto blocked = [](auto map, const Pose2& start) {
+    for (std::size_t i = 0; i < map.data.size(); ++i) {
+      const auto at = srf_cartographer::compose(start, Pose2{map.info.origin.position.x + (static_cast<double>(i % map.info.width) + 0.5) * map.info.resolution,
+                                                             map.info.origin.position.y + (static_cast<double>(i / map.info.width) + 0.5) * map.info.resolution, 0.0});
+      if (at[0] > 1.0 && at[0] < 8.0 && at[1] > 4.5 && at[1] < 9.5) map.data[i] = 100;
+    }
+    return map;
+  };
+  const auto blob = srf_cartographer::align_maps(blocked(a, start_a), blocked(b, start_b));
+  std::printf("  막힌 덩어리: 둘째 %.2f — %s\n", blob.runner_up, blob.reason.c_str());
+  CHECK(blob.ok);
+}
+
+// 액션으로: 새 폴더 하나가 생기고 원본은 그대로다. 못 만들면 (이름이 있다 · 지도가 없다 · 못 맞춘다) 아무것도 안 남는다
+SRF_TEST(map_merge_node_makes_one_new_map_and_never_touches_the_originals) {
+  namespace fs = std::filesystem;
+  const auto maps = fs::temp_directory_path() / "srf_cartographer_merge_test";
+  fs::remove_all(maps);
+  Pose2 at_a, at_b, at_c;
+  const auto a = merge_test::walked_map(merge_test::bent_room(), {{1.0, 1.5}, {11.5, 1.5}, {11.5, 5.0}}, 0.0, &at_a);
+  const auto b = merge_test::walked_map(merge_test::bent_room(), {{12.0, 8.5}, {12.0, 2.5}, {5.0, 2.5}}, 0.0, &at_b);
+  const auto elsewhere = merge_test::walked_map(place_test::corridor(), {{0.5, 0.0}, {20.0, 0.0}}, 0.0, &at_c);
+  for (const auto& [name, grid] : std::vector<std::pair<std::string, const srf_engine::msgs::OccupancyGrid*>>{{"a", &a}, {"b", &b}, {"elsewhere", &elsewhere}}) {
+    fs::create_directories(maps / name);
+    (void)srf_map::save_map(*grid, (maps / name / "map").string());
+  }
+  // 두 지도에 같은 이름의 마커 하나씩, 저마다의 출발 자리, 3D 점 하나 · 면 둘 (하나는 채운 것) · keyframe 한 장
+  for (const std::string name : {"a", "b"}) {
+    srf_engine::msgs::MapMarkers markers;
+    srf_engine::msgs::MapMarker dock, start;
+    dock.name = "dock", dock.pose.position.x = 1.0, dock.pose.orientation.w = 1.0;
+    start.name = "start", start.pose.orientation.w = 1.0, start.properties = {{"role", "start"}};
+    markers.markers = {dock, start};
+    srf_engine::msgs::MapZone zone;
+    zone.name = "zone " + name, zone.polygon = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}}, zone.pose.orientation.w = 1.0;
+    markers.zones = {zone};
+    srf_map::save_markers(markers, (maps / name / "markers.yaml").string());
+    srf_engine::PlyMesh mesh;
+    mesh.triangles = {{1, 2, 3}, {1, 3, 4}}, mesh.filled = 1, mesh.fill = "full";
+    CHECK(srf_engine::write_ply((maps / name / "surface.ply").string(), srf_engine::make_cloud({{1, 0, 0.5F}, {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}}, std::vector<std::array<std::uint8_t, 3>>(5, {9, 9, 9}), "map", 0.0), mesh, 4));
+    srf_engine::KeyframeCloud cloud;
+    cloud.stamp = 1.0, cloud.map_from_sensor.translation = {1.0, 0.0, 0.5}, cloud.map_from_sensor.rotation = {0.0, 0.0, 0.0, 1.0}, cloud.points = {{0.0F, 0.0F, 1.0F}}, cloud.colors = {{1, 2, 3}};
+    CHECK(srf_engine::write_keyframe_clouds((maps / name / srf_engine::KEYFRAME_CLOUDS_FILE_NAME).string(), {srf_engine::pack_keyframe_cloud(cloud)}));
+  }
+  std::ofstream(maps / "b" / "slam_state.bin") << "x";
+  std::map<fs::path, std::string> before;
+  for (const auto& entry : fs::recursive_directory_iterator(maps))
+    if (entry.is_regular_file()) before[entry.path()] = merge_test::bytes(entry.path());
+
+  using String = srf_engine::msgs::String;
+  srf_engine::Context context;
+  srf_cartographer::MapMergeNode node(context, "map_merge", {{"maps_directory", maps.string()}});
+  srf_engine::ActionClient<String, String, String> client(context, "map_merge");
+  std::atomic<int> feedbacks{0};
+  const auto merge = [&](const std::string& goal) {
+    const auto answer = client.send_goal(String{goal}, [&](const String&) { ++feedbacks; })->result(120.0);
+    return srf_engine::Json::parse(std::any_cast<String>(answer.result).data).value_or(srf_engine::Json::object());
+  };
+  for (const std::string goal : {R"({"maps":["a","b"],"name":"a"})", R"({"maps":["a","none"],"name":"new"})", R"({"maps":["a"],"name":"new"})", R"({"maps":["a","a"],"name":"new"})",
+                                 R"({"maps":["a","b"],"name":"../new"})", R"({"maps":["a","../b"],"name":"new"})", R"({"maps":["a","elsewhere"],"name":"new"})", "not json"}) {
+    const auto answer = merge(goal);
+    CHECK(!answer["ok"].as_bool(true) && !answer["reason"].as_string().empty());
+  }
+  CHECK(!fs::exists(maps / "new") && !fs::exists(maps / ".merging"));
+  {  // 도중에 취소
+    const auto stopped = srf_cartographer::merge_maps(maps, {"a", "b"}, "new", [](double progress, const std::string&) { return progress < 0.95; });
+    CHECK(!stopped.ok && stopped.reason == "cancelled");
+    CHECK(!fs::exists(maps / "new") && !fs::exists(maps / ".merging"));
+  }
+  const auto answer = merge(R"({"maps":["a","b"],"name":"new"})");
+  CHECK(answer["ok"].as_bool(false));
+  CHECK(feedbacks > 5);
+  CHECK(!fs::exists(maps / ".merging"));
+  CHECK_EQ(std::size_t{1}, answer["left_out"].as_array().size());
+  const auto& placed = answer["maps"].as_array().at(1);
+  const Pose2 pose{placed["x"].as_double(), placed["y"].as_double(), placed["yaw"].as_double()};
+  const auto merged = srf_map::load_map((maps / "new" / "map.yaml").string());
+  CHECK(merged.info.width * merged.info.height > a.info.width * a.info.height);
+  const auto where = srf_cartographer::compose(pose, Pose2{1.0, 0.0, 0.0});  // b 의 (1, 0)
+  const auto markers = srf_map::load_markers((maps / "new" / "markers.yaml").string());
+  CHECK_EQ(std::size_t{3}, markers.markers.size());  // dock · start · dock (b)
+  CHECK_EQ(std::size_t{2}, markers.zones.size());
+  const auto* dock = srf_map::find_marker(markers, "dock (b)");
+  CHECK(dock != nullptr);
+  if (dock) CHECK(std::hypot(dock->pose.position.x - where[0], dock->pose.position.y - where[1]) < 0.01);
+  std::vector<std::array<float, 3>> points;
+  std::vector<std::array<std::uint8_t, 3>> colors;
+  srf_engine::PlyMesh mesh;
+  CHECK(srf_engine::read_ply((maps / "new" / "surface.ply").string(), points, colors));
+  CHECK_EQ(std::size_t{2}, points.size());
+  if (points.size() == 2) CHECK(std::hypot(points[1][0] - where[0], points[1][1] - where[1]) < 0.001);
+  CHECK(srf_engine::read_ply((maps / "new" / "surface.ply").string(), points, colors, &mesh));
+  CHECK_EQ(std::size_t{4}, mesh.triangles.size());
+  CHECK_EQ(std::size_t{2}, mesh.filled);
+  int frames = 0;
+  (void)srf_engine::read_keyframe_clouds((maps / "new" / srf_engine::KEYFRAME_CLOUDS_FILE_NAME).string(), [&](srf_engine::KeyframeCloud&& cloud, std::size_t) {
+    if (++frames == 2) CHECK(std::hypot(cloud.map_from_sensor.translation.x - where[0], cloud.map_from_sensor.translation.y - where[1]) < 0.001);
+    return true;
+  });
+  CHECK_EQ(2, frames);
+  for (const auto& [path, text] : before) CHECK(merge_test::bytes(path) == text);
+  fs::remove_all(maps);
 }

@@ -434,6 +434,7 @@ Status: `mode()`, `slam_status()`, `scans()` (number of accepted scans), `reject
 ## Related docs
 
 - [Architecture](docs/architecture.md) — parts, threads, flow, states
+- [map_merge](docs/map_merge.md) — one new map out of saved maps (action `map_merge`)
 - [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog.md) — map name management, mode switching, pose save/restore
 - [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server.md) · [map_saver](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_saver.md)
 - [ekf](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/ekf.md) · [diff_drive_odometry](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/diff_drive_odometry.md) — `odom → base_footprint`

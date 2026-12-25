@@ -434,6 +434,7 @@ nodes.push_back(std::make_unique<srf_cartographer::CartographerNode>(
 ## 관련 문서
 
 - [Architecture](docs/architecture_KO.md) — 짜임 · 스레드 · 흐름 · 상태
+- [map_merge](docs/map_merge_KO.md) — 저장된 지도 여럿으로 새 지도 하나 (액션 `map_merge`)
 - [map_catalog](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_catalog_KO.md) — 지도 이름 관리, 모드 전환, pose 저장/복원
 - [map_server](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_server_KO.md) · [map_saver](https://github.com/dooboostore-robotics/srf-map/blob/main/docs/map_saver_KO.md)
 - [ekf](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/ekf_KO.md) · [diff_drive_odometry](https://github.com/dooboostore-robotics/srf-localization/blob/main/docs/diff_drive_odometry_KO.md) — `odom → base_footprint`

@@ -32,6 +32,11 @@ jobs:
           repository: dooboostore-robotics/srf-point-cloud-reconstruction
           path: srf-point-cloud-reconstruction
           token: ${{ secrets.SRF_REPOS_TOKEN || github.token }}
+      - uses: actions/checkout@v4
+        with:
+          repository: dooboostore-robotics/srf-map
+          path: srf-map
+          token: ${{ secrets.SRF_REPOS_TOKEN || github.token }}
       - run: cmake -S srf-cartographer -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSRF_ENGINE_DIR="$GITHUB_WORKSPACE/srf-engine"
       - run: cmake --build build
       - run: ctest --test-dir build --output-on-failure
@@ -59,6 +64,11 @@ jobs:
         with:
           repository: dooboostore-robotics/srf-point-cloud-reconstruction
           path: srf-point-cloud-reconstruction
+          token: ${{ secrets.SRF_REPOS_TOKEN || github.token }}
+      - uses: actions/checkout@v4
+        with:
+          repository: dooboostore-robotics/srf-map
+          path: srf-map
           token: ${{ secrets.SRF_REPOS_TOKEN || github.token }}
       - run: cmake -S srf-cartographer -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSRF_ENGINE_DIR="$GITHUB_WORKSPACE/srf-engine"
       - run: cmake --build build

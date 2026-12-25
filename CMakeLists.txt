@@ -49,12 +49,26 @@ if(NOT TARGET srf_point_cloud_reconstruction::srf_point_cloud_reconstruction)
   endif()
 endif()
 
+# srf_map::srf_map (map files, map markers): from the parent project, or a srf-map checkout next to this repo.
+if(NOT TARGET srf_map::srf_map)
+  set(SRF_MAP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../srf-map" CACHE PATH "srf-map checkout (fetched from GitHub when missing)")
+  if(EXISTS "${SRF_MAP_DIR}/CMakeLists.txt")
+    add_subdirectory(${SRF_MAP_DIR} srf_map_build)
+  else()
+    include(FetchContent)
+    FetchContent_Declare(srf_map GIT_REPOSITORY https://github.com/dooboostore-robotics/srf-map.git GIT_TAG main GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(srf_map)
+  endif()
+endif()
+
 option(SRF_CARTOGRAPHER_BUILD_TESTS "Build srf_cartographer tests" ${_srf_cartographer_tests_default})
 
 # 2D SLAM in the style of cartographer_ros: scan matching against a probability grid, map -> odom TF, mapping / localization modes.
 add_library(srf_cartographer STATIC
   src/nodes/cartographer_node.cpp
+  src/nodes/map_merge_node.cpp
   src/hole_filling.cpp
+  src/map_merge.cpp
   src/map_mesh.cpp
   src/plugins/builtin_plugins.cpp
   src/plugins/loop_closers.cpp
@@ -73,7 +87,7 @@ add_library(srf_cartographer::srf_cartographer ALIAS srf_cartographer)
 target_include_directories(srf_cartographer PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-target_link_libraries(srf_cartographer PUBLIC srf_engine::srf_engine srf_tf::srf_tf PRIVATE srf_point_cloud_reconstruction::srf_point_cloud_reconstruction)
+target_link_libraries(srf_cartographer PUBLIC srf_engine::srf_engine srf_tf::srf_tf srf_map::srf_map PRIVATE srf_point_cloud_reconstruction::srf_point_cloud_reconstruction)
 target_compile_options(srf_cartographer PRIVATE -Wall -Wextra -Wpedantic)
 
 if(SRF_CARTOGRAPHER_BUILD_TESTS)
@@ -83,7 +97,7 @@ if(SRF_CARTOGRAPHER_BUILD_TESTS)
     tests/test_cartographer.cpp
     ${SRF_ENGINE_SOURCE_DIR}/tests/test_main.cpp)
   target_include_directories(srf_cartographer_tests PRIVATE ${SRF_ENGINE_SOURCE_DIR}/tests)
-  target_link_libraries(srf_cartographer_tests PRIVATE srf_cartographer::srf_cartographer)
+  target_link_libraries(srf_cartographer_tests PRIVATE srf_cartographer::srf_cartographer srf_map::srf_map)
   target_compile_options(srf_cartographer_tests PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME srf_cartographer_tests COMMAND srf_cartographer_tests)
 endif()
