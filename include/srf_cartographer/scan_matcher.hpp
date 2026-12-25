@@ -41,7 +41,7 @@ struct SurfacePoints {
   std::vector<std::array<std::uint8_t, 3>> colors;
 };
 
-// project 가 점마다 그 점을 본 센서를 적는다: 구름에 vp_* (카메라 여럿을 합친 구름 — concatenate_data) 가 있으면 점마다 그 센서, 없으면 클라우드 원점 하나.
+// project 가 점마다 그 점을 본 센서를 적는다: 구름에 vp_* (카메라 여럿을 합친 구름 — point_cloud_merge) 가 있으면 점마다 그 센서, 없으면 클라우드 원점 하나.
 //   거리 (min_range · max_range) 와 바닥 여유 (floor_slope) 도 그 센서에서 잰다
 struct ProjectedViewpoints {
   std::vector<std::array<double, 3>> at;           // 센서 자리 (parent 좌표) — 구름에 나온 차례
