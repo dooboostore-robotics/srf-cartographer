@@ -119,6 +119,7 @@ SurfacePoints surface_hole_points(const SurfacePoints& surface, double cell, dou
   }
   const auto index = [step](double v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(v / step)) & 0x1FFFFF); };
   SurfacePoints out;
+  std::vector<Vec> filled;  // 채운 구멍의 가운데
   std::vector<Vec> all, rest, inliers, left;
   std::vector<std::uint32_t> rest_of, inlier_of, left_of;  // 그 점의 surface 번호
   std::vector<int> raster;                                  // 칸마다 inliers 번호, -1 = 점이 없다
@@ -196,7 +197,15 @@ SurfacePoints surface_hole_points(const SurfacePoints& surface, double cell, dou
           made.push_back({plane.at[0] + a * u[0] + b * v[0], plane.at[1] + a * u[1] + b * v[1], plane.at[2] + a * u[2] + b * v[2]});
           for (std::size_t k = 0; k < 3; ++k) middle[k] += made.back()[k] / static_cast<double>(hole.size());
         }
-        if (((index(middle[0]) << 42) | (index(middle[1]) << 21) | index(middle[2])) != key) return;  // 옆 정육면체가 맡는다
+        // 정육면체마다 칸을 따로 놓아 같은 구멍의 가운데가 조금씩 다르다: 경계에서 한 칸까지는 서로 미루지 않고 먼저 본 쪽이 채운다
+        const auto mine = [&](std::size_t k, unsigned shift) {
+          const auto block = (key >> shift) & 0x1FFFFF;
+          return index(middle[k] - cell) == block || index(middle[k] + cell) == block;
+        };
+        if (!mine(0, 42) || !mine(1, 21) || !mine(2, 0)) return;  // 옆 정육면체가 맡는다
+        for (const auto& other : filled)
+          if (const Vec d = minus(other, middle); dot(d, d) < 4.0 * cell * cell) return;  // 옆 정육면체가 이미 채웠다
+        filled.push_back(middle);
         for (const auto& p : made) {
           double sum = 0.0;
           Vec color{};

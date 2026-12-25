@@ -1446,6 +1446,25 @@ SRF_TEST(surface_hole_points_fill_a_hole_in_a_flat_surface_only) {
   }
   CHECK(low > 130 && high < 160 && high - low >= 5);
 
+  for (int i = -10; i <= 10; ++i)  // 구멍의 가운데가 나눈 정육면체 (0.3 m) 의 경계를 지나가도: 빠뜨리지도, 두 번 채우지도 않는다
+    for (int j = -10; j <= 10; ++j) {
+      srf_cartographer::SurfacePoints floor;
+      add_patch(floor, {1.2 + 0.002 * i, 0.002 * j, 0}, {1, 0, 0}, {0, 1, 0}, 0.4, 0.4, hole(0, 0, 0.1));
+      const auto points = surface_hole_points(floor, 0.02, 0.15).points;
+      double closest = points.empty() ? 0.0 : 1.0;
+      for (std::size_t a = 0; a < points.size(); ++a)
+        for (std::size_t b = 0; b < a; ++b) closest = std::min<double>(closest, std::hypot(points[a][0] - points[b][0], points[a][1] - points[b][1], points[a][2] - points[b][2]));
+      CHECK(closest > 0.019);  // 한 번 채운 점은 2 cm 칸마다 하나
+    }
+  for (int i = -10; i <= 10; ++i) {  // 경계 양쪽의 다른 두 구멍 (사이 5 cm) 은 둘 다 채운다
+    srf_cartographer::SurfacePoints floor;
+    const double x = 1.2 + 0.002 * i;
+    add_patch(floor, {x, 0, 0}, {1, 0, 0}, {0, 1, 0}, 0.4, 0.4, [&](double a, double b) { return hole(-0.075, 0, 0.1)(a, b) && hole(0.075, 0, 0.1)(a, b); });
+    const auto points = surface_hole_points(floor, 0.02, 0.15).points;
+    const auto left = std::count_if(points.begin(), points.end(), [x](const auto& p) { return p[0] < x; });
+    CHECK(left > 3 && static_cast<std::ptrdiff_t>(points.size()) - left > 3);
+  }
+
   srf_cartographer::SurfacePoints boxes;  // 나란한 상자 둘 (사이 8 cm): 위아래가 뚫린 틈
   add_patch(boxes, {0, 0, 0.3}, {1, 0, 0}, up, 0.4, 0.3, [](double a, double) { return std::abs(a) > 0.04; });
   CHECK_EQ(std::size_t{0}, surface_hole_points(boxes, 0.02, 0.3).points.size());
