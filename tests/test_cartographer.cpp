@@ -1514,7 +1514,7 @@ SRF_TEST(fill_holes_parameters_explain_what_they_refuse) {
     CHECK_EQ(std::string(), reason(name, std::string("0.15")));
     for (const char* bad : {"", "0", "-0.1", "abc", "0.15m", "nan", "inf"}) CHECK(reason(name, std::string(bad)).find("0 보다 큰 지름") != std::string::npos);
     CHECK_EQ(std::string("0.15"), std::get<std::string>(context.parameters().get("cartographer", name)));  // 거절하면 앞의 값 그대로
-    CHECK(reason(name, 0.15).find("따옴표로 감싼다: '0.15'") != std::string::npos);
+    CHECK(reason(name, 0.15).find("put it in quotes: '0.15'") != std::string::npos);
     CHECK_EQ(std::string(), reason(name, std::string("none")));
     std::string at_start;  // 켤 때 (yaml 의 따옴표 없는 0.15)
     try {
@@ -1522,7 +1522,7 @@ SRF_TEST(fill_holes_parameters_explain_what_they_refuse) {
     } catch (const std::exception& error) {
       at_start = error.what();
     }
-    CHECK(at_start.find("따옴표로 감싼다: '0.15'") != std::string::npos);
+    CHECK(at_start.find("put it in quotes: '0.15'") != std::string::npos);
   }
   CHECK(reason("fill_holes_2d", std::string("full")).find("길을 찾는다") != std::string::npos);
   // surface 는 채운 3D 면이 있어야 한다. 쓰는 동안은 3D 채우기를 못 끈다
