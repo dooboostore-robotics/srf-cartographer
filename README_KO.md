@@ -282,7 +282,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 | `map_surface_save_resolution` | double | `0.005` | > 0 | 3D 점을 쌓는 칸 (m). `write_state` 때 `surface.ply` 도 이 밀도 |
 | `fill_holes_3d` | string | `"full"` | `none` · `full` · 0 보다 큰 지름(m)의 글 | 내는 3D 점과 저장할 때 만드는 면에서 이보다 작은 구멍을 채운다. `full` 은 면만 빈틈없이 닫고 점은 그대로 둔다. yaml 에서는 따옴표로: `"0.15"` |
 | `map_mesh_memory_mb` | double | `map_surface_topic` 이 있으면 `200.0`, 없으면 `0.0` | ≥ 0 | 지도를 저장할 때 `surface.ply` 의 면을 만들 재료(keyframe 의 구름, `keyframe_clouds.bin` 으로도 적는다)를 메모리에 갖고 있을 한도(MB). `0` = 갖고 있지 않고 면도 없다 |
-| `occluded_clear_m` | double | `0.0` | ≥ 0 | 저장할 때 만드는 면에 쓴다. 0 보다 크면 다시 본 면보다 이 거리(m) 안쪽 뒤에 있는, 전에 잰 면을 지운다(srf-point-cloud-reconstruction 의 것과 같은 뜻). `0` 이면 남긴다: 낮은 벽 뒤로 본 바닥이 남지만, 카메라 쪽으로 옮긴 물건의 옛 면도 남는다. 물건이 움직이는 곳의 로봇은 `1.5` |
+| `occluded_clear_m` | double | `0.0` | ≥ 0 | 저장할 때 만드는 면에 쓴다. 0 보다 크면 다시 본 면보다 이 거리(m) 안쪽 뒤에 있는, 전에 잰 면을 지운다(srf-point-cloud-reconstruction 의 것과 같은 뜻). `0` 이면 남긴다: 낮은 벽 뒤로 본 바닥이 남지만, 카메라 쪽으로 옮긴 물건의 옛 면도 남는다. 그 물건이 떠나고 그 자리를 다시 꿰뚫어 보면 지워진다. `1.5` 는 전에 본 벽 · 바닥도 지운다: 시뮬 마을에서 칸의 8 %, `0` 이면 1 % |
 | `fill_holes_2d` | string | `"none"` | `none` · `surface` · 0 보다 큰 지름(m)의 글 | 보는 용도로만. 지름: 빈 칸으로만 둘러싸인 이보다 작은 모름을 내는 `map` (그래서 저장하는 지도도) 에서 빈 칸으로. `surface`: 저장하는 지도의 모름을 카메라가 본 면의 높이로 정한다. `fill_holes_3d` 가 `none` 이면 거절한다. yaml 에서 숫자는 따옴표로: `"0.15"` |
 | `fill_holes_3d_initial` · `fill_holes_2d_initial` | string | | 읽기 전용 | 노드가 켜질 때의 두 값 (화면이 "설정 파일 값" 으로 보인다). 면을 만들 때 쓴 `fill_holes_3d` 는 `surface.ply` 머리에 `comment srf_fill_holes <값>` 으로 남는다 |
 | `resolution` | double | `0.05` | > 0 | 새 지도의 셀 크기(m). 바꾸면 다음 새 지도(mapping 모드, 초기화, 지도 읽기)부터 적용 |
