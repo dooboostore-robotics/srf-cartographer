@@ -329,7 +329,7 @@ lidar scan 말고도 `points` 클라우드를 받아 섞는다. `mapping` 과 `l
 
 ### 플러그인 (갈아끼우기)
 
-srf-nav 의 planner · controller 와 같은 꼴: 자리마다 인터페이스 하나 (`include/srf_cartographer/plugins/plugin.hpp`), 이름 → 만드는 함수의 정적 registry. 생성자의 마지막 인자 `CartographerPlugins` (기본 `builtin_plugins()`) 에 `add` 하면 밖에서 만든 플러그인도 쓴다. 목록 · 바꾸기는 ROS 2 controller_manager 의 `list_controllers` · `switch_controller` 처럼 서비스 (`list_plugins` · `set_plugin`).
+srf-nav 의 planner · controller 와 같은 꼴: 자리마다 인터페이스 하나 (`include/srf_cartographer/plugins/plugin.hpp`), 이름 → 만드는 함수의 정적 registry (srf-engine 의 [`PluginRegistry`](https://github.com/dooboostore-robotics/srf-engine/blob/main/docs/plugins_KO.md)). 생성자의 마지막 인자 `CartographerPlugins` (기본 `builtin_plugins()`) 에 `add` 하면 밖에서 만든 플러그인도 쓴다. 목록 · 바꾸기는 ROS 2 controller_manager 의 `list_controllers` · `switch_controller` 처럼 서비스 (`list_plugins` · `set_plugin`).
 
 | 자리 | 하는 일 | 든 것 (굵게 = 기본) |
 |---|---|---|

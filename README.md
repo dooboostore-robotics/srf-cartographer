@@ -329,7 +329,7 @@ Besides the lidar scan, the node takes the `points` cloud and mixes it in, in bo
 
 ### Plugins (swappable)
 
-Same shape as srf-nav's planners and controllers: one interface per slot (`include/srf_cartographer/plugins/plugin.hpp`) and a static registry of name → factory. Add your own to the constructor's last argument `CartographerPlugins` (default `builtin_plugins()`). Listing and switching are services, like ROS 2 controller_manager's `list_controllers` · `switch_controller` (`list_plugins` · `set_plugin`).
+Same shape as srf-nav's planners and controllers: one interface per slot (`include/srf_cartographer/plugins/plugin.hpp`) and a static registry of name → factory (srf-engine's [`PluginRegistry`](https://github.com/dooboostore-robotics/srf-engine/blob/main/docs/plugins.md)). Add your own to the constructor's last argument `CartographerPlugins` (default `builtin_plugins()`). Listing and switching are services, like ROS 2 controller_manager's `list_controllers` · `switch_controller` (`list_plugins` · `set_plugin`).
 
 | Slot | Does | Built in (bold = default) |
 |---|---|---|

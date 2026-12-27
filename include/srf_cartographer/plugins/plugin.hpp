@@ -14,6 +14,7 @@
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
 #include "srf_engine/node.hpp"
+#include "srf_engine/plugin.hpp"
 
 namespace srf_cartographer {
 
@@ -99,24 +100,7 @@ class LoopCloser : public Plugin {
 };
 
 template <class T>
-class Registry {
- public:
-  using Factory = std::function<std::unique_ptr<T>()>;
-  void add(const std::string& name, Factory factory) { factories_[name] = std::move(factory); }
-  [[nodiscard]] std::unique_ptr<T> create(const std::string& name) const {
-    const auto it = factories_.find(name);
-    return it == factories_.end() ? nullptr : it->second();
-  }
-  [[nodiscard]] bool contains(const std::string& name) const { return factories_.count(name) != 0; }
-  [[nodiscard]] std::vector<std::string> names() const {
-    std::vector<std::string> out;
-    for (const auto& [name, factory] : factories_) out.push_back(name);
-    return out;
-  }
-
- private:
-  std::map<std::string, Factory> factories_;
-};
+using Registry = srf_engine::PluginRegistry<T>;
 
 struct CartographerPlugins {
   Registry<PointSampler> samplers;
