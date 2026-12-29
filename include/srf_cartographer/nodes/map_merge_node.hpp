@@ -15,7 +15,7 @@
 #include <memory>
 #include <string>
 
-#include "srf_engine/action.hpp"
+#include "srf_engine/action/action_server.hpp"
 #include "srf_engine/msgs.hpp"
 #include "srf_engine/node.hpp"
 #include "srf_map/map_srv.hpp"
