@@ -14,7 +14,8 @@
 #include "srf_cartographer/probability_grid.hpp"
 #include "srf_cartographer/scan_matcher.hpp"
 #include "srf_engine/node.hpp"
-#include "srf_engine/plugin.hpp"
+#include "srf_engine/plugin/plugin.hpp"
+#include "srf_engine/plugin/plugin_registry.hpp"
 
 namespace srf_cartographer {
 

@@ -25,6 +25,7 @@
 #include "srf_engine/keyframe_cloud_io.hpp"
 #include "srf_engine/msgs.hpp"
 #include "srf_engine/node.hpp"
+#include "srf_engine/plugin/plugin_slot.hpp"
 #include "srf_tf/buffer.hpp"
 #include "srf_tf/robot_body.hpp"
 #include "srf_tf/tf_topics.hpp"
