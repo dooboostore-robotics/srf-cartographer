@@ -21,7 +21,7 @@ namespace srf_cartographer {
 
 // 플러그인 (srf-nav 의 planner · controller 와 같은 꼴 — pluginlib 대신 정적 registry): 자리 (slot) 마다 인터페이스 하나.
 //   CartographerNode 는 켤 때 registry 에 있는 것을 다 만들어 configure(node, slot) 하고, 읽기 전용 파라미터 "<slot>.plugin" 이 고른 것으로 시작한다.
-//   플러그인은 자기 파라미터를 "<slot>.<이름>" 으로 선언한다. 서비스 (controller_manager 의 list_controllers · switch_controller 처럼):
+//   플러그인은 자기 파라미터를 "<slot>.<이름>" 으로 선언한다. 서비스 (ROS 2 controller_manager 의 list_controllers · switch_controller 처럼):
 //     <노드>/list_plugins  (String 무시) → JSON {"sampler": {"current": "...", "available": [{"name": "...", "description": "..."}]}, "submap": {...}, "matcher": {...}, "loop": {...}}
 //     <노드>/set_plugin    "sampler=srf_cartographer::EdgeSampler" → {"ok": true} | {"ok": false, "error": "..."} — 실행 중에 바꿔 끼운다 (상태는 노드의 지도 · keyframe 에 있다)
 class Plugin {

@@ -175,7 +175,7 @@ CartographerNode::CartographerNode(Context& context, std::string name, std::map<
                                                                    });
   for (const auto& kind : refiner_parameter_.value()) refiners_.push_back(refiners_all_.at(kind)), refiner_names_.push_back(kind);
   setup_slot(loop_, plugins.loop_closers, "loop", "srf_cartographer::SubmapLoopCloser");
-  // 플러그인 목록 (자리마다 지금 것 · 고를 수 있는 것) 과 바꾸기 — controller_manager 의 list_controllers · switch_controller 처럼 서비스
+  // 플러그인 목록 (자리마다 지금 것 · 고를 수 있는 것) 과 바꾸기 — ROS 2 controller_manager 의 list_controllers · switch_controller 처럼 서비스
   create_service<msgs::String, msgs::String>(this->name() + "/list_plugins", [this](const msgs::String&) { return msgs::String{plugins_json()}; });
   create_service<msgs::String, msgs::String>(this->name() + "/set_plugin", [this](const msgs::String& request) {
     const std::string error = set_plugin(request.data);
